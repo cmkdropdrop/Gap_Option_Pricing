@@ -12,8 +12,8 @@ Standard-Event:
     event = 1, falls in den nächsten prediction_horizon_bars der Return vom
     Forecast-Cutoff zu einem Zukunfts-Close <= -event_threshold ist.
 
-Beispiel mit event_threshold=0.03:
-    event = 1, falls BTCUSDT in den nächsten 6 4h-Bars mindestens 3% unter den
+Beispiel mit event_threshold=0.045:
+    event = 1, falls BTCUSDT in den nächsten 6 4h-Bars mindestens 4.5% unter den
     Cutoff-Close fällt.
 
 Wichtig:
@@ -43,6 +43,11 @@ from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
+
+try:
+    from scipy.special import erf as scipy_erf
+except ImportError:
+    scipy_erf = None
 
 try:
     import optuna
@@ -82,8 +87,16 @@ EventDirection = Literal["down", "up"]
 DeviceLike = Literal["auto", "cpu", "cuda", "mps"]
 DataSourceType = Literal["auto", "csv", "sqlite"]
 ReturnMode = Literal["cumulative", "step"]
-ThresholdMode = Literal["fixed", "best-f1", "best-f2", "target-recall", "top-rate"]
-LossType = Literal["weighted-bce", "focal"]
+ThresholdMode = Literal[
+    "fixed",
+    "best-f1",
+    "best-f2",
+    "target-recall",
+    "top-rate",
+    "best-short-pnl",
+]
+LossType = Literal["weighted-bce", "focal", "multi-quantile"]
+ShortPositionSizeMode = Literal["lopez-de-prado", "linear", "convex", "sqrt"]
 
 DEFAULT_DB = str(Path(__file__).resolve().with_name("BTCUSDT_4h_ohlcv.sqlite"))
 DEFAULT_SYMBOL = "BTCUSDT"
@@ -91,7 +104,7 @@ DEFAULT_INTERVAL = "4h"
 DEFAULT_SEQUENCE_BARS = 42
 DEFAULT_MIN_INTRADAY_BARS_PER_DAY = 6
 DEFAULT_OUTPUT_DIR = "outputs/gap_lstm_artifacts"
-DEFAULT_EVENT_THRESHOLD = 0.03
+DEFAULT_EVENT_THRESHOLD = 0.045
 DEFAULT_PREDICTION_DAYS = 1.0
 DEFAULT_SAMPLE_STRIDE_BARS = 1
 DEFAULT_RETURN_MODE: ReturnMode = "cumulative"
@@ -99,8 +112,9 @@ DEFAULT_THRESHOLD_MODE: ThresholdMode = "best-f2"
 DEFAULT_TARGET_RECALL = 0.50
 DEFAULT_TOP_RATE = 0.10
 DEFAULT_MAX_ALERT_RATE = 0.30
-DEFAULT_LOSS_TYPE: LossType = "focal"
+DEFAULT_LOSS_TYPE: LossType = "multi-quantile"
 DEFAULT_FOCAL_GAMMA = 2.0
+DEFAULT_QUANTILES = (0.01, 0.025, 0.05, 0.10, 0.20, 0.50)
 DEFAULT_WALK_FORWARD_OUTPUT_DIR = "outputs/gap_lstm_walk_forward"
 DEFAULT_WALK_FORWARD_TRAIN_YEARS = 2
 DEFAULT_WALK_FORWARD_TEST_MONTHS = 1
@@ -108,6 +122,18 @@ DEFAULT_WALK_FORWARD_STEP_MONTHS = 1
 DEFAULT_HPO_OUTPUT_DIR = "outputs/gap_lstm_hpo"
 DEFAULT_HPO_TRIALS = 50
 DEFAULT_HPO_SEED = 42
+DEFAULT_SHORT_HOLD_DAYS = 1.0
+DEFAULT_SHORT_NOTIONAL = 1_000_000.0
+DEFAULT_SHORT_COST_BPS = 10.0
+DEFAULT_SHORT_COOLDOWN_HOURS = 24.0
+DEFAULT_SHORT_SIZE_MODE: ShortPositionSizeMode = "lopez-de-prado"
+DEFAULT_SHORT_MIN_FRACTION = 0.0
+DEFAULT_SHORT_MAX_FRACTION = 1.0
+DEFAULT_SHORT_SIZE_POWER = 2.0
+DEFAULT_HPO_MIN_SHORT_TRADES = 50
+DEFAULT_HPO_MIN_EVENT_RECALL = 0.02
+DEFAULT_HPO_NEGATIVE_FOLD_PNL_PENALTY = 0.05
+DEFAULT_SHORT_THRESHOLD_MIN_TRADES = 1.0
 
 
 @dataclass(frozen=True)
@@ -139,6 +165,7 @@ class ModelConfig:
     hidden_dim: int
     num_layers: int
     dropout: float
+    output_dim: int = 1
 
 
 @dataclass(frozen=True)
@@ -157,14 +184,15 @@ class TrainConfig:
     verbose_epochs: bool
     loss_type: LossType
     focal_gamma: float
+    quantiles: Tuple[float, ...] = DEFAULT_QUANTILES
 
 
 class GapSequenceDataset(Dataset):
     def __init__(self, X: np.ndarray, y: np.ndarray) -> None:
         if X.ndim != 3:
             raise ValueError("X muss die Form (samples, sequence_hours, features) haben.")
-        if y.ndim != 1:
-            raise ValueError("y muss eindimensional sein.")
+        if y.ndim not in (1, 2):
+            raise ValueError("y muss eindimensional oder zweidimensional sein.")
         if len(X) != len(y):
             raise ValueError("X und y müssen gleich viele Samples enthalten.")
 
@@ -198,6 +226,8 @@ class GapEventLSTM(nn.Module):
             raise ValueError("num_layers muss strikt positiv sein.")
         if not 0.0 <= config.dropout < 1.0:
             raise ValueError("dropout muss im Intervall [0, 1) liegen.")
+        if int(config.output_dim) <= 0:
+            raise ValueError("output_dim muss strikt positiv sein.")
 
         lstm_dropout = config.dropout if config.num_layers > 1 else 0.0
 
@@ -216,7 +246,7 @@ class GapEventLSTM(nn.Module):
             nn.Linear(config.hidden_dim, config.hidden_dim),
             nn.GELU(),
             nn.Dropout(config.dropout),
-            nn.Linear(config.hidden_dim, 1),
+            nn.Linear(config.hidden_dim, int(config.output_dim)),
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -226,8 +256,8 @@ class GapEventLSTM(nn.Module):
         _, (h_n, _) = self.lstm(x)
         last_hidden = h_n[-1]
         last_hidden = self.layer_norm(last_hidden)
-        logits = self.head(last_hidden).squeeze(-1)
-        return logits
+        output = self.head(last_hidden)
+        return output.squeeze(-1) if output.shape[-1] == 1 else output
 
 
 def set_seed(seed: int) -> None:
@@ -798,6 +828,10 @@ def build_forward_bar_gap_event_labels(
 
     dates = pd.DatetimeIndex(df.index)
     closes = df["close"].to_numpy(dtype=float)
+    close_by_timestamp = {
+        pd.Timestamp(timestamp): float(close)
+        for timestamp, close in zip(dates, closes)
+    }
     rows: List[Dict[str, Any]] = []
     horizon = int(prediction_horizon_bars)
     last_cutoff_idx = len(df) - horizon - 1
@@ -808,6 +842,13 @@ def build_forward_bar_gap_event_labels(
     for cutoff_idx in range(0, last_cutoff_idx + 1, int(sample_stride_bars)):
         cutoff_close = float(closes[cutoff_idx])
         cutoff_timestamp = pd.Timestamp(dates[cutoff_idx])
+        hedge_exit_timestamp = cutoff_timestamp + pd.Timedelta(days=DEFAULT_SHORT_HOLD_DAYS)
+        hedge_exit_close = close_by_timestamp.get(hedge_exit_timestamp, np.nan)
+        hedge_return = (
+            float(hedge_exit_close) / cutoff_close - 1.0
+            if pd.notna(hedge_exit_close) and cutoff_close > 0.0
+            else np.nan
+        )
         horizon_end_idx = cutoff_idx + horizon
 
         worst_future_return: Optional[float] = None
@@ -863,6 +904,12 @@ def build_forward_bar_gap_event_labels(
                 "forecast_start_timestamp": pd.Timestamp(dates[cutoff_idx + 1]),
                 "forecast_end_timestamp": pd.Timestamp(dates[horizon_end_idx]),
                 "cutoff_close": cutoff_close,
+                "hedge_entry_timestamp": cutoff_timestamp,
+                "hedge_exit_timestamp": hedge_exit_timestamp,
+                "hedge_entry_close": cutoff_close,
+                "hedge_exit_close": hedge_exit_close,
+                "hedge_holding_days": DEFAULT_SHORT_HOLD_DAYS,
+                "hedge_return": hedge_return,
                 "event": int(event),
                 "event_timestamp": pd.Timestamp(dates[event_idx]) if event_idx is not None else pd.NaT,
                 "event_return": np.nan if event_return is None else float(event_return),
@@ -1075,6 +1122,90 @@ def make_loader(
     )
 
 
+def parse_quantile_levels(raw: Any) -> Tuple[float, ...]:
+    if raw is None:
+        values = list(DEFAULT_QUANTILES)
+    elif isinstance(raw, str):
+        values = [float(part.strip()) for part in raw.split(",") if part.strip()]
+    else:
+        values = [float(value) for value in raw]
+
+    if not values:
+        raise ValueError("--quantiles darf nicht leer sein.")
+    if any(not 0.0 < value < 1.0 for value in values):
+        raise ValueError("Alle Quantile muessen im Intervall (0, 1) liegen.")
+
+    unique = sorted(set(values))
+    return tuple(float(value) for value in unique)
+
+
+def format_quantile_column(quantile: float) -> str:
+    return f"predicted_q{int(round(float(quantile) * 1000)):03d}"
+
+
+def is_quantile_loss(loss_type: str) -> bool:
+    return str(loss_type) == "multi-quantile"
+
+
+def pinball_loss(
+    predictions: torch.Tensor,
+    targets: torch.Tensor,
+    quantiles: Sequence[float],
+) -> torch.Tensor:
+    if predictions.ndim != 2:
+        raise ValueError("MultiQuantile-Predictions muessen die Form (batch, quantiles) haben.")
+
+    q = torch.as_tensor(quantiles, dtype=predictions.dtype, device=predictions.device).view(1, -1)
+    if predictions.shape[1] != q.shape[1]:
+        raise ValueError("Anzahl Modelloutputs passt nicht zu --quantiles.")
+
+    target = targets.view(-1, 1)
+    error = target - predictions
+    return torch.mean(torch.maximum(q * error, (q - 1.0) * error))
+
+
+def quantile_event_probabilities(
+    quantile_predictions: np.ndarray,
+    quantiles: Sequence[float],
+    event_threshold: float,
+    event_direction: EventDirection,
+) -> np.ndarray:
+    preds = np.asarray(quantile_predictions, dtype=float)
+    if preds.ndim == 1:
+        preds = preds.reshape(-1, 1)
+
+    q_levels = np.asarray(quantiles, dtype=float)
+    if preds.shape[1] != len(q_levels):
+        raise ValueError("Quantile-Predictions und Quantile-Level passen nicht zusammen.")
+
+    order = np.argsort(q_levels)
+    q_levels = q_levels[order]
+    preds = preds[:, order]
+    result = np.zeros(preds.shape[0], dtype=float)
+
+    threshold = -float(event_threshold) if event_direction == "down" else float(event_threshold)
+    for idx, row in enumerate(preds):
+        clean = np.asarray(row, dtype=float)
+        if not np.all(np.isfinite(clean)):
+            result[idx] = 0.0
+            continue
+
+        monotone = np.maximum.accumulate(clean)
+        unique_returns: List[float] = []
+        unique_levels: List[float] = []
+        for return_value, quantile in zip(monotone, q_levels):
+            if unique_returns and math.isclose(float(return_value), unique_returns[-1], rel_tol=0.0, abs_tol=1e-12):
+                unique_levels[-1] = float(quantile)
+            else:
+                unique_returns.append(float(return_value))
+                unique_levels.append(float(quantile))
+
+        cdf_at_threshold = float(np.interp(threshold, unique_returns, unique_levels, left=0.0, right=1.0))
+        result[idx] = cdf_at_threshold if event_direction == "down" else 1.0 - cdf_at_threshold
+
+    return np.clip(result, 0.0, 1.0)
+
+
 def sigmoid_np(x: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-x))
 
@@ -1191,30 +1322,489 @@ def fbeta_from_counts(tp: int, fp: int, fn: int, beta: float) -> float:
     return float((1.0 + beta2) * tp / denom) if denom > 0 else 0.0
 
 
+def format_log_amount(value: float) -> str:
+    return f"{float(value):,.2f}".replace(",", "'")
+
+
+def lopez_de_prado_binary_bet_size(probability: float) -> float:
+    """Binary meta-labeling bet size: m = 2*Phi(z)-1 with z=(p-0.5)/sqrt(p*(1-p))."""
+    return float(lopez_de_prado_binary_bet_size_array(np.asarray([probability]))[0])
+
+
+def erf_array(values: np.ndarray) -> np.ndarray:
+    values = np.asarray(values, dtype=float)
+    if scipy_erf is not None:
+        return np.asarray(scipy_erf(values), dtype=float)
+
+    flat = values.ravel()
+    result = np.fromiter((math.erf(float(value)) for value in flat), dtype=float, count=len(flat))
+    return result.reshape(values.shape)
+
+
+def lopez_de_prado_binary_bet_size_array(probabilities: np.ndarray) -> np.ndarray:
+    p = np.clip(np.asarray(probabilities, dtype=float), 1e-12, 1.0 - 1e-12)
+    z_score = (p - 0.5) / np.sqrt(p * (1.0 - p))
+    return np.clip(erf_array(z_score / math.sqrt(2.0)), 0.0, 1.0)
+
+
+def short_size_params_from_args(args: argparse.Namespace) -> Dict[str, Any]:
+    min_fraction = float(getattr(args, "short_min_fraction", DEFAULT_SHORT_MIN_FRACTION))
+    max_fraction = float(getattr(args, "short_max_fraction", DEFAULT_SHORT_MAX_FRACTION))
+    size_power = float(getattr(args, "short_size_power", DEFAULT_SHORT_SIZE_POWER))
+    size_mode = str(getattr(args, "short_size_mode", DEFAULT_SHORT_SIZE_MODE))
+
+    if min_fraction < 0.0 or max_fraction < 0.0:
+        raise ValueError("Short-Positionsgroessen muessen nicht-negativ sein.")
+    if max_fraction < min_fraction:
+        raise ValueError("--short-max-fraction darf nicht kleiner als --short-min-fraction sein.")
+    if size_power <= 0.0:
+        raise ValueError("--short-size-power muss strikt positiv sein.")
+    if size_mode not in {"lopez-de-prado", "linear", "convex", "sqrt"}:
+        raise ValueError("--short-size-mode muss lopez-de-prado, linear, convex oder sqrt sein.")
+
+    return {
+        "min_fraction": min_fraction,
+        "max_fraction": max_fraction,
+        "size_power": size_power,
+        "size_mode": size_mode,
+    }
+
+
+def short_position_size_fractions(
+    probabilities: np.ndarray,
+    decision_threshold: float,
+    args: argparse.Namespace,
+) -> np.ndarray:
+    params = short_size_params_from_args(args)
+    probabilities = np.asarray(probabilities, dtype=float)
+    result = np.zeros_like(probabilities, dtype=float)
+    threshold = min(1.0, max(0.0, float(decision_threshold)))
+    active = probabilities >= threshold
+
+    if not np.any(active):
+        return result
+
+    p = np.clip(probabilities[active], 0.0, 1.0)
+    min_fraction = float(params["min_fraction"])
+    max_fraction = float(params["max_fraction"])
+    size_mode = str(params["size_mode"])
+    size_power = float(params["size_power"])
+
+    if size_mode == "lopez-de-prado":
+        if threshold >= 1.0:
+            confidence = (p >= 1.0).astype(float)
+        else:
+            normalized_edge = np.clip((p - threshold) / (1.0 - threshold), 0.0, 1.0)
+            confidence = 0.5 + 0.5 * normalized_edge
+        intensity = lopez_de_prado_binary_bet_size_array(confidence)
+    else:
+        if threshold >= 1.0:
+            intensity = (p >= 1.0).astype(float)
+        else:
+            intensity = np.clip((p - threshold) / (1.0 - threshold), 0.0, 1.0)
+
+        if size_mode == "sqrt":
+            intensity = np.sqrt(intensity)
+        elif size_mode == "convex":
+            intensity = intensity ** size_power
+
+    result[active] = min_fraction + (max_fraction - min_fraction) * intensity
+    return result
+
+
+def short_position_size_fraction(
+    probability: float,
+    decision_threshold: float,
+    args: argparse.Namespace,
+) -> float:
+    return float(
+        short_position_size_fractions(
+            np.asarray([probability], dtype=float),
+            decision_threshold=decision_threshold,
+            args=args,
+        )[0]
+    )
+
+
+def cooldown_mask_for_signals(
+    timestamps: pd.Series,
+    raw_signal: np.ndarray,
+    cooldown_hours: float,
+) -> np.ndarray:
+    return cooldown_mask_from_timestamp_ns(
+        timestamp_ns_from_values(timestamps),
+        raw_signal=raw_signal,
+        cooldown_hours=cooldown_hours,
+    )
+
+
+def timestamp_ns_from_values(values: Any) -> np.ndarray:
+    parsed = pd.to_datetime(values, utc=True, errors="coerce")
+    if isinstance(parsed, pd.Series):
+        return parsed.astype("int64").to_numpy()
+    return pd.DatetimeIndex(parsed).asi8
+
+
+def cooldown_mask_from_timestamp_ns(
+    timestamps_ns: np.ndarray,
+    raw_signal: np.ndarray,
+    cooldown_hours: float,
+) -> np.ndarray:
+    timestamps_ns = np.asarray(timestamps_ns, dtype=np.int64)
+    raw_signal = np.asarray(raw_signal, dtype=bool)
+    keep = np.zeros(len(raw_signal), dtype=bool)
+    cooldown_ns = int(pd.Timedelta(hours=max(0.0, float(cooldown_hours))).value)
+    previous_ns: Optional[int] = None
+    valid_timestamp = timestamps_ns != pd.NaT.value
+
+    for idx in np.flatnonzero(raw_signal & valid_timestamp):
+        ts_ns = int(timestamps_ns[idx])
+        if previous_ns is None or ts_ns - previous_ns >= cooldown_ns:
+            keep[idx] = True
+            previous_ns = ts_ns
+
+    return keep
+
+
+def short_execution_params_from_args(args: argparse.Namespace) -> Dict[str, float]:
+    short_notional = float(getattr(args, "short_notional", DEFAULT_SHORT_NOTIONAL))
+    short_cost_bps = float(getattr(args, "short_cost_bps", DEFAULT_SHORT_COST_BPS))
+    cooldown_hours = float(getattr(args, "short_cooldown_hours", DEFAULT_SHORT_COOLDOWN_HOURS))
+
+    if short_notional < 0.0:
+        raise ValueError("--short-notional muss nicht-negativ sein.")
+    if short_cost_bps < 0.0:
+        raise ValueError("--short-cost-bps muss nicht-negativ sein.")
+    if cooldown_hours < 0.0:
+        raise ValueError("--short-cooldown-hours muss nicht-negativ sein.")
+
+    return {
+        "short_notional": short_notional,
+        "short_cost_bps": short_cost_bps,
+        "cooldown_hours": cooldown_hours,
+    }
+
+
+def prepare_short_pnl_inputs(
+    sample_info: pd.DataFrame,
+    probabilities: np.ndarray,
+    args: Optional[argparse.Namespace] = None,
+) -> Dict[str, np.ndarray]:
+    probabilities = np.asarray(probabilities, dtype=float)
+    if len(sample_info) != len(probabilities):
+        raise ValueError("sample_info und probabilities muessen gleich lang sein.")
+
+    for column in ["cutoff_timestamp", "hedge_return"]:
+        if column not in sample_info.columns:
+            raise ValueError(f"Short-PnL benoetigt Spalte {column!r} in sample_info.")
+
+    hedge_return = pd.to_numeric(sample_info["hedge_return"], errors="coerce").to_numpy(dtype=float)
+    timestamps_ns = timestamp_ns_from_values(sample_info["cutoff_timestamp"])
+    result = {
+        "probabilities": probabilities,
+        "hedge_return": hedge_return,
+        "timestamps_ns": timestamps_ns,
+    }
+    return result
+
+
+def compute_short_pnl_arrays(
+    prepared_inputs: Dict[str, np.ndarray],
+    decision_threshold: float,
+    args: argparse.Namespace,
+) -> Dict[str, np.ndarray]:
+    execution = short_execution_params_from_args(args)
+    probabilities = prepared_inputs["probabilities"]
+    hedge_return = prepared_inputs["hedge_return"]
+    timestamps_ns = prepared_inputs["timestamps_ns"]
+
+    valid_execution = np.isfinite(hedge_return) & (timestamps_ns != pd.NaT.value)
+    raw_signal = (probabilities >= float(decision_threshold)) & valid_execution
+    kept_signal = cooldown_mask_from_timestamp_ns(
+        timestamps_ns=timestamps_ns,
+        raw_signal=raw_signal,
+        cooldown_hours=float(execution["cooldown_hours"]),
+    )
+
+    if "base_size_fraction" in prepared_inputs:
+        fractions = prepared_inputs["base_size_fraction"].copy()
+    else:
+        fractions = short_position_size_fractions(
+            probabilities,
+            decision_threshold=decision_threshold,
+            args=args,
+        )
+    fractions[~kept_signal] = 0.0
+
+    notional = float(execution["short_notional"]) * fractions
+    gross_pnl = -notional * np.nan_to_num(hedge_return, nan=0.0)
+    costs = notional * float(execution["short_cost_bps"]) / 10_000.0
+    net_pnl = gross_pnl - costs
+
+    return {
+        "short_signal": kept_signal.astype(int),
+        "short_size_fraction": fractions,
+        "short_notional": notional,
+        "short_gross_pnl": gross_pnl,
+        "short_cost": costs,
+        "short_net_pnl": net_pnl,
+    }
+
+
+def build_short_trade_pnl_frame(
+    sample_info: pd.DataFrame,
+    probabilities: np.ndarray,
+    decision_threshold: float,
+    args: argparse.Namespace,
+) -> pd.DataFrame:
+    df = sample_info.reset_index(drop=True).copy()
+    arrays = compute_short_pnl_arrays(
+        prepared_inputs=prepare_short_pnl_inputs(df, probabilities, args=args),
+        decision_threshold=decision_threshold,
+        args=args,
+    )
+    for column, values in arrays.items():
+        df[column] = values
+    return df
+
+
+def short_trade_pnl_summary(frame: pd.DataFrame) -> Dict[str, float]:
+    if frame.empty or "short_net_pnl" not in frame.columns:
+        return {
+            "short_trades": 0.0,
+            "short_total_notional": 0.0,
+            "short_total_gross_pnl": 0.0,
+            "short_total_cost": 0.0,
+            "short_total_net_pnl": 0.0,
+            "short_average_size_fraction": 0.0,
+            "short_win_rate": 0.0,
+        }
+
+    active = frame["short_size_fraction"].astype(float) > 0.0
+    active_frame = frame.loc[active]
+    trades = int(active.sum())
+    return {
+        "short_trades": float(trades),
+        "short_total_notional": float(frame["short_notional"].sum()),
+        "short_total_gross_pnl": float(frame["short_gross_pnl"].sum()),
+        "short_total_cost": float(frame["short_cost"].sum()),
+        "short_total_net_pnl": float(frame["short_net_pnl"].sum()),
+        "short_average_size_fraction": (
+            float(active_frame["short_size_fraction"].mean()) if trades > 0 else 0.0
+        ),
+        "short_win_rate": (
+            float((active_frame["short_net_pnl"] > 0.0).mean()) if trades > 0 else 0.0
+        ),
+    }
+
+
+def short_trade_pnl_summary_from_arrays(arrays: Dict[str, np.ndarray]) -> Dict[str, float]:
+    if not arrays:
+        return {
+            "short_trades": 0.0,
+            "short_total_notional": 0.0,
+            "short_total_gross_pnl": 0.0,
+            "short_total_cost": 0.0,
+            "short_total_net_pnl": 0.0,
+            "short_average_size_fraction": 0.0,
+            "short_win_rate": 0.0,
+        }
+
+    fractions = np.asarray(arrays["short_size_fraction"], dtype=float)
+    net_pnl = np.asarray(arrays["short_net_pnl"], dtype=float)
+    active = fractions > 0.0
+    trades = int(np.sum(active))
+    return {
+        "short_trades": float(trades),
+        "short_total_notional": float(np.sum(arrays["short_notional"])),
+        "short_total_gross_pnl": float(np.sum(arrays["short_gross_pnl"])),
+        "short_total_cost": float(np.sum(arrays["short_cost"])),
+        "short_total_net_pnl": float(np.sum(net_pnl)),
+        "short_average_size_fraction": float(np.mean(fractions[active])) if trades > 0 else 0.0,
+        "short_win_rate": float(np.mean(net_pnl[active] > 0.0)) if trades > 0 else 0.0,
+    }
+
+
+def validate_hpo_objective_args(args: argparse.Namespace) -> None:
+    if int(getattr(args, "min_hpo_short_trades", DEFAULT_HPO_MIN_SHORT_TRADES)) < 0:
+        raise ValueError("--min-hpo-short-trades muss nicht-negativ sein.")
+
+    min_recall = float(getattr(args, "min_hpo_event_recall", DEFAULT_HPO_MIN_EVENT_RECALL))
+    if not 0.0 <= min_recall <= 1.0:
+        raise ValueError("--min-hpo-event-recall muss im Intervall [0, 1] liegen.")
+
+    missing_trade_penalty = getattr(args, "hpo_missing_short_trade_penalty", None)
+    if missing_trade_penalty is not None and float(missing_trade_penalty) < 0.0:
+        raise ValueError("--hpo-missing-short-trade-penalty muss nicht-negativ sein.")
+
+    missing_recall_penalty = getattr(args, "hpo_missing_event_recall_penalty", None)
+    if missing_recall_penalty is not None and float(missing_recall_penalty) < 0.0:
+        raise ValueError("--hpo-missing-event-recall-penalty muss nicht-negativ sein.")
+
+    if float(getattr(args, "hpo_negative_fold_pnl_penalty", DEFAULT_HPO_NEGATIVE_FOLD_PNL_PENALTY)) < 0.0:
+        raise ValueError("--hpo-negative-fold-pnl-penalty muss nicht-negativ sein.")
+
+
+def hpo_objective_penalty_scales(args: argparse.Namespace) -> Tuple[float, float]:
+    execution = short_execution_params_from_args(args)
+    missing_trade_penalty = getattr(args, "hpo_missing_short_trade_penalty", None)
+    if missing_trade_penalty is None:
+        cost_floor_bps = max(float(execution["short_cost_bps"]), 1.0)
+        missing_trade_penalty = max(float(execution["short_notional"]) * cost_floor_bps / 10_000.0, 1.0)
+
+    missing_recall_penalty = getattr(args, "hpo_missing_event_recall_penalty", None)
+    if missing_recall_penalty is None:
+        missing_recall_penalty = max(float(execution["short_notional"]), 1.0)
+
+    return float(missing_trade_penalty), float(missing_recall_penalty)
+
+
+def hpo_objective_components(
+    aggregate_short_pnl: Dict[str, float],
+    aggregate_metrics: Dict[str, Any],
+    fold_summary: Optional[pd.DataFrame],
+    args: argparse.Namespace,
+) -> Dict[str, float]:
+    validate_hpo_objective_args(args)
+    raw_short_net_pnl = float(aggregate_short_pnl.get("short_total_net_pnl", 0.0))
+    short_trades = float(aggregate_short_pnl.get("short_trades", 0.0))
+    recall = float(aggregate_metrics.get("recall", 0.0))
+
+    min_short_trades = float(max(0, int(getattr(args, "min_hpo_short_trades", DEFAULT_HPO_MIN_SHORT_TRADES))))
+    min_event_recall = float(getattr(args, "min_hpo_event_recall", DEFAULT_HPO_MIN_EVENT_RECALL))
+    missing_trade_penalty_per_trade, missing_recall_penalty_per_unit = hpo_objective_penalty_scales(args)
+
+    missing_short_trades = max(0.0, min_short_trades - short_trades)
+    missing_event_recall = max(0.0, min_event_recall - recall)
+    short_trade_penalty = missing_short_trades * missing_trade_penalty_per_trade
+    event_recall_penalty = missing_event_recall * missing_recall_penalty_per_unit
+
+    negative_fold_pnl = 0.0
+    if fold_summary is not None and not fold_summary.empty and "short_total_net_pnl" in fold_summary.columns:
+        fold_pnl = pd.to_numeric(fold_summary["short_total_net_pnl"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        negative_fold_pnl = float(np.sum(np.clip(-fold_pnl, 0.0, None)))
+
+    negative_fold_penalty_rate = float(
+        getattr(args, "hpo_negative_fold_pnl_penalty", DEFAULT_HPO_NEGATIVE_FOLD_PNL_PENALTY)
+    )
+    negative_fold_penalty = negative_fold_pnl * negative_fold_penalty_rate
+    total_penalty = short_trade_penalty + event_recall_penalty + negative_fold_penalty
+
+    return {
+        "objective_value": raw_short_net_pnl - total_penalty,
+        "objective_short_net_pnl": raw_short_net_pnl,
+        "objective_total_penalty": total_penalty,
+        "objective_short_trade_penalty": short_trade_penalty,
+        "objective_event_recall_penalty": event_recall_penalty,
+        "objective_negative_fold_penalty": negative_fold_penalty,
+        "objective_negative_fold_pnl": negative_fold_pnl,
+        "objective_missing_short_trades": missing_short_trades,
+        "objective_missing_event_recall": missing_event_recall,
+        "objective_min_short_trades": min_short_trades,
+        "objective_min_event_recall": min_event_recall,
+        "objective_missing_short_trade_penalty_per_trade": missing_trade_penalty_per_trade,
+        "objective_missing_event_recall_penalty_per_unit": missing_recall_penalty_per_unit,
+        "objective_negative_fold_penalty_rate": negative_fold_penalty_rate,
+    }
+
+
+def short_threshold_min_recall(args: argparse.Namespace) -> float:
+    value = getattr(args, "short_threshold_min_recall", None)
+    if value is None:
+        value = getattr(args, "min_hpo_event_recall", 0.0)
+    value = float(value)
+    if not 0.0 <= value <= 1.0:
+        raise ValueError("--short-threshold-min-recall muss im Intervall [0, 1] liegen.")
+    return value
+
+
+def add_short_threshold_objective(
+    grid: pd.DataFrame,
+    args: argparse.Namespace,
+) -> pd.DataFrame:
+    if "short_total_net_pnl" not in grid.columns or "short_trades" not in grid.columns:
+        raise ValueError("best-short-pnl benoetigt Short-PnL-Spalten im Threshold-Grid.")
+
+    min_trades = float(getattr(args, "short_threshold_min_trades", DEFAULT_SHORT_THRESHOLD_MIN_TRADES))
+    if min_trades < 0.0:
+        raise ValueError("--short-threshold-min-trades muss nicht-negativ sein.")
+    min_recall = short_threshold_min_recall(args)
+    missing_trade_penalty_per_trade, missing_recall_penalty_per_unit = hpo_objective_penalty_scales(args)
+
+    scored = grid.copy()
+    short_trades = pd.to_numeric(scored["short_trades"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    recall = pd.to_numeric(scored["recall"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    short_pnl = pd.to_numeric(scored["short_total_net_pnl"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+
+    missing_trades = np.clip(min_trades - short_trades, 0.0, None)
+    missing_recall = np.clip(min_recall - recall, 0.0, None)
+    trade_penalty = missing_trades * missing_trade_penalty_per_trade
+    recall_penalty = missing_recall * missing_recall_penalty_per_unit
+
+    scored["short_threshold_min_trades"] = min_trades
+    scored["short_threshold_min_recall"] = min_recall
+    scored["short_threshold_trade_penalty"] = trade_penalty
+    scored["short_threshold_recall_penalty"] = recall_penalty
+    scored["short_threshold_total_penalty"] = trade_penalty + recall_penalty
+    scored["short_threshold_objective"] = short_pnl - scored["short_threshold_total_penalty"].to_numpy(dtype=float)
+    return scored
+
+
+def evaluate_short_trade_pnl(
+    sample_info: pd.DataFrame,
+    probabilities: np.ndarray,
+    decision_threshold: float,
+    args: argparse.Namespace,
+) -> Dict[str, float]:
+    return short_trade_pnl_summary_from_arrays(
+        compute_short_pnl_arrays(
+            prepared_inputs=prepare_short_pnl_inputs(sample_info, probabilities, args=args),
+            decision_threshold=decision_threshold,
+            args=args,
+        )
+    )
+
+
 def threshold_grid_metrics(
     y_true: np.ndarray,
     probabilities: np.ndarray,
     thresholds: Sequence[float],
+    sample_info: Optional[pd.DataFrame] = None,
+    args: Optional[argparse.Namespace] = None,
 ) -> pd.DataFrame:
     rows: List[Dict[str, Any]] = []
+    short_inputs = (
+        prepare_short_pnl_inputs(sample_info, probabilities, args=args)
+        if sample_info is not None and args is not None
+        else None
+    )
 
     for threshold in thresholds:
         metrics = compute_metrics(y_true, probabilities, float(threshold))
         cm = metrics["confusion_matrix"]
-        rows.append(
-            {
-                "threshold": float(threshold),
-                "precision": metrics["precision"],
-                "recall": metrics["recall"],
-                "f1": metrics["f1"],
-                "f2": fbeta_from_counts(cm["tp"], cm["fp"], cm["fn"], beta=2.0),
-                "predicted_positive_rate": metrics["predicted_positive_rate"],
-                "tn": cm["tn"],
-                "fp": cm["fp"],
-                "fn": cm["fn"],
-                "tp": cm["tp"],
-            }
-        )
+        row = {
+            "threshold": float(threshold),
+            "precision": metrics["precision"],
+            "recall": metrics["recall"],
+            "f1": metrics["f1"],
+            "f2": fbeta_from_counts(cm["tp"], cm["fp"], cm["fn"], beta=2.0),
+            "predicted_positive_rate": metrics["predicted_positive_rate"],
+            "tn": cm["tn"],
+            "fp": cm["fp"],
+            "fn": cm["fn"],
+            "tp": cm["tp"],
+        }
+        if short_inputs is not None and args is not None:
+            row.update(
+                short_trade_pnl_summary_from_arrays(
+                    compute_short_pnl_arrays(
+                        prepared_inputs=short_inputs,
+                        decision_threshold=float(threshold),
+                        args=args,
+                    )
+                )
+            )
+        rows.append(row)
 
     return pd.DataFrame(rows)
 
@@ -1238,6 +1828,7 @@ def select_decision_threshold(
     y_val: np.ndarray,
     val_probabilities: np.ndarray,
     args: argparse.Namespace,
+    sample_info: Optional[pd.DataFrame] = None,
 ) -> Tuple[float, Dict[str, Any], pd.DataFrame]:
     mode = str(args.threshold_mode)
     thresholds = parse_threshold_grid(args.threshold_grid)
@@ -1258,6 +1849,8 @@ def select_decision_threshold(
         y_true=y_val,
         probabilities=val_probabilities,
         thresholds=thresholds,
+        sample_info=sample_info,
+        args=args if sample_info is not None else None,
     )
     max_alert_rate = float(args.max_alert_rate)
     if not 0.0 < max_alert_rate <= 1.0:
@@ -1294,16 +1887,57 @@ def select_decision_threshold(
             raise ValueError("--top-rate muss im Intervall (0, 1] liegen.")
         selected_threshold = float(np.quantile(val_probabilities, 1.0 - top_rate))
         selection_reason = "validation_probability_quantile"
+    elif mode == "best-short-pnl":
+        if sample_info is None:
+            raise ValueError("threshold_mode='best-short-pnl' benoetigt Validation-sample_info.")
+        grid = add_short_threshold_objective(grid, args)
+        capped_grid = grid[grid["predicted_positive_rate"] <= max_alert_rate]
+        candidate_grid = capped_grid if not capped_grid.empty else grid
+
+        min_trades = float(getattr(args, "short_threshold_min_trades", DEFAULT_SHORT_THRESHOLD_MIN_TRADES))
+        min_recall = short_threshold_min_recall(args)
+        eligible_grid = candidate_grid[
+            (candidate_grid["short_trades"] >= min_trades)
+            & (candidate_grid["recall"] >= min_recall)
+        ]
+        if not eligible_grid.empty:
+            selection_grid = eligible_grid
+            selection_reason = "max_validation_robust_short_pnl_min_trade_recall_alert_capped"
+        else:
+            trade_eligible_grid = candidate_grid[candidate_grid["short_trades"] >= min_trades]
+            if not trade_eligible_grid.empty:
+                selection_grid = trade_eligible_grid
+                selection_reason = "max_validation_robust_short_pnl_min_trade_alert_capped"
+            else:
+                selection_grid = candidate_grid
+                selection_reason = "max_validation_robust_short_pnl_alert_capped"
+
+        row = selection_grid.sort_values(
+            ["short_threshold_objective", "short_total_net_pnl", "short_win_rate", "threshold"],
+            ascending=[False, False, False, False],
+        ).iloc[0]
+        selected_threshold = float(row["threshold"])
     else:
         raise ValueError("--threshold-mode ist ungültig.")
 
     selected_metrics = compute_metrics(y_val, val_probabilities, selected_threshold)
+    selected_short_pnl = (
+        evaluate_short_trade_pnl(
+            sample_info=sample_info,
+            probabilities=val_probabilities,
+            decision_threshold=selected_threshold,
+            args=args,
+        )
+        if sample_info is not None
+        else None
+    )
     return selected_threshold, {
         "threshold_mode": mode,
         "selected_threshold": selected_threshold,
         "selection_reason": selection_reason,
         "max_alert_rate": max_alert_rate,
         "validation_metrics_at_selected_threshold": selected_metrics,
+        "validation_short_pnl_at_selected_threshold": selected_short_pnl,
     }, grid
 
 
@@ -1336,26 +1970,37 @@ def train_one_model(
     config: TrainConfig,
     device: torch.device,
 ) -> Tuple[GapEventLSTM, Dict[str, List[float]]]:
-    positives = int(np.sum(y_train == 1))
-    negatives = int(np.sum(y_train == 0))
-
-    if positives <= 0 or negatives <= 0:
-        raise ValueError("Der Trainingssplit muss positive und negative Beispiele enthalten.")
-
-    pos_weight_value = negatives / positives
-    pos_weight = torch.tensor([pos_weight_value], dtype=torch.float32, device=device)
-
-    if config.loss_type not in {"weighted-bce", "focal"}:
-        raise ValueError("loss_type muss 'weighted-bce' oder 'focal' sein.")
+    if config.loss_type not in {"weighted-bce", "focal", "multi-quantile"}:
+        raise ValueError("loss_type muss 'weighted-bce', 'focal' oder 'multi-quantile' sein.")
     if config.focal_gamma < 0:
         raise ValueError("focal_gamma darf nicht negativ sein.")
 
-    bce_criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+    pos_weight: Optional[torch.Tensor] = None
+    bce_criterion: Optional[nn.BCEWithLogitsLoss] = None
+    if not is_quantile_loss(config.loss_type):
+        positives = int(np.sum(y_train == 1))
+        negatives = int(np.sum(y_train == 0))
+
+        if positives <= 0 or negatives <= 0:
+            raise ValueError("Der Trainingssplit muss positive und negative Beispiele enthalten.")
+
+        pos_weight_value = negatives / positives
+        pos_weight = torch.tensor([pos_weight_value], dtype=torch.float32, device=device)
+        bce_criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+    else:
+        parse_quantile_levels(config.quantiles)
 
     def criterion(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        if is_quantile_loss(config.loss_type):
+            return pinball_loss(logits, targets, config.quantiles)
+
         if config.loss_type == "weighted-bce":
+            if bce_criterion is None:
+                raise ValueError("BCE-Kriterium wurde nicht initialisiert.")
             return bce_criterion(logits, targets)
 
+        if pos_weight is None:
+            raise ValueError("pos_weight wurde nicht initialisiert.")
         bce = F.binary_cross_entropy_with_logits(
             logits,
             targets,
@@ -1629,6 +2274,9 @@ def write_predictions_csv(
     y_true: np.ndarray,
     probabilities: np.ndarray,
     decision_threshold: float,
+    short_pnl_args: Optional[argparse.Namespace] = None,
+    quantile_predictions: Optional[np.ndarray] = None,
+    quantile_levels: Optional[Sequence[float]] = None,
 ) -> None:
     output = Path(path)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -1638,8 +2286,17 @@ def write_predictions_csv(
         y_true=y_true,
         probabilities=probabilities,
         decision_threshold=decision_threshold,
+        quantile_predictions=quantile_predictions,
+        quantile_levels=quantile_levels,
     )
     df.insert(0, "selected_threshold", float(decision_threshold))
+    if short_pnl_args is not None:
+        df = build_short_trade_pnl_frame(
+            sample_info=df,
+            probabilities=probabilities,
+            decision_threshold=decision_threshold,
+            args=short_pnl_args,
+        )
 
     df.to_csv(output, index=False)
 
@@ -1650,11 +2307,24 @@ def predictions_frame(
     probabilities: np.ndarray,
     decision_threshold: float,
     fold_number: Optional[int] = None,
+    quantile_predictions: Optional[np.ndarray] = None,
+    quantile_levels: Optional[Sequence[float]] = None,
 ) -> pd.DataFrame:
     df = sample_info.reset_index(drop=True).copy()
     df["event"] = np.asarray(y_true, dtype=int)
     df["event_probability"] = np.asarray(probabilities, dtype=float)
     df["predicted_event"] = (df["event_probability"] >= float(decision_threshold)).astype(int)
+    if quantile_predictions is not None:
+        if quantile_levels is None:
+            raise ValueError("quantile_levels muss gesetzt sein, wenn quantile_predictions gesetzt ist.")
+        preds = np.asarray(quantile_predictions, dtype=float)
+        if preds.ndim == 1:
+            preds = preds.reshape(-1, 1)
+        levels = list(quantile_levels)
+        if preds.shape != (len(df), len(levels)):
+            raise ValueError("Quantile-Predictions haben eine unerwartete Form.")
+        for idx, quantile in enumerate(levels):
+            df[format_quantile_column(float(quantile))] = preds[:, idx]
 
     if fold_number is not None:
         df.insert(0, "fold", int(fold_number))
@@ -1810,20 +2480,25 @@ def build_train_config_from_args(args: argparse.Namespace) -> TrainConfig:
         verbose_epochs=args.verbose_epochs,
         loss_type=args.loss_type,
         focal_gamma=args.focal_gamma,
+        quantiles=parse_quantile_levels(getattr(args, "quantiles", DEFAULT_QUANTILES)),
     )
 
 
 def fit_lstm_for_splits(
     X_train_raw: np.ndarray,
     y_train: np.ndarray,
+    returns_train: np.ndarray,
     X_val_raw: np.ndarray,
     y_val: np.ndarray,
+    returns_val: np.ndarray,
     X_test_raw: np.ndarray,
     y_test: np.ndarray,
+    returns_test: np.ndarray,
     feature_cols: Sequence[str],
     args: argparse.Namespace,
     train_config: TrainConfig,
     device: torch.device,
+    sample_info_val: Optional[pd.DataFrame] = None,
 ) -> Dict[str, Any]:
     scaler = fit_standardizer(X_train_raw)
 
@@ -1831,15 +2506,24 @@ def fit_lstm_for_splits(
     X_val = transform_with_standardizer(X_val_raw, scaler)
     X_test = transform_with_standardizer(X_test_raw, scaler)
 
-    train_loader = make_loader(X_train, y_train, batch_size=args.batch_size, shuffle=True)
-    val_loader = make_loader(X_val, y_val, batch_size=args.batch_size, shuffle=False)
-    test_loader = make_loader(X_test, y_test, batch_size=args.batch_size, shuffle=False)
+    quantile_mode = is_quantile_loss(train_config.loss_type)
+    y_train_target = np.asarray(returns_train if quantile_mode else y_train, dtype=np.float32)
+    y_val_target = np.asarray(returns_val if quantile_mode else y_val, dtype=np.float32)
+    y_test_target = np.asarray(returns_test if quantile_mode else y_test, dtype=np.float32)
+
+    train_loader = make_loader(X_train, y_train_target, batch_size=args.batch_size, shuffle=True)
+    train_eval_loader = make_loader(X_train, y_train_target, batch_size=args.batch_size, shuffle=False)
+    val_loader = make_loader(X_val, y_val_target, batch_size=args.batch_size, shuffle=False)
+    test_loader = make_loader(X_test, y_test_target, batch_size=args.batch_size, shuffle=False)
+
+    quantiles = parse_quantile_levels(train_config.quantiles)
 
     model_config = ModelConfig(
         input_dim=len(feature_cols),
         hidden_dim=args.hidden_dim,
         num_layers=args.num_layers,
         dropout=args.dropout,
+        output_dim=len(quantiles) if quantile_mode else 1,
     )
     model = GapEventLSTM(model_config)
 
@@ -1852,18 +2536,29 @@ def fit_lstm_for_splits(
         device=device,
     )
 
-    train_logits, train_y = evaluate_logits(model, train_loader, device)
-    val_logits, val_y = evaluate_logits(model, val_loader, device)
-    calibrator = fit_platt_calibrator(val_logits, val_y)
-    test_logits, test_y = evaluate_logits(model, test_loader, device)
+    train_outputs, _ = evaluate_logits(model, train_eval_loader, device)
+    val_outputs, _ = evaluate_logits(model, val_loader, device)
+    test_outputs, _ = evaluate_logits(model, test_loader, device)
 
-    train_prob = calibrated_probabilities(train_logits, calibrator)
-    val_prob = calibrated_probabilities(val_logits, calibrator)
-    test_prob = calibrated_probabilities(test_logits, calibrator)
+    if quantile_mode:
+        calibrator = None
+        train_prob = quantile_event_probabilities(train_outputs, quantiles, args.event_threshold, args.event_direction)
+        val_prob = quantile_event_probabilities(val_outputs, quantiles, args.event_threshold, args.event_direction)
+        test_prob = quantile_event_probabilities(test_outputs, quantiles, args.event_threshold, args.event_direction)
+    else:
+        calibrator = fit_platt_calibrator(val_outputs, y_val)
+        train_prob = calibrated_probabilities(train_outputs, calibrator)
+        val_prob = calibrated_probabilities(val_outputs, calibrator)
+        test_prob = calibrated_probabilities(test_outputs, calibrator)
+
+    train_y = np.asarray(y_train, dtype=int)
+    val_y = np.asarray(y_val, dtype=int)
+    test_y = np.asarray(y_test, dtype=int)
     selected_threshold, threshold_selection, threshold_grid = select_decision_threshold(
         y_val=val_y,
         val_probabilities=val_prob,
         args=args,
+        sample_info=sample_info_val,
     )
 
     return {
@@ -1878,6 +2573,10 @@ def fit_lstm_for_splits(
         "train_prob": train_prob,
         "val_prob": val_prob,
         "test_prob": test_prob,
+        "train_quantiles": train_outputs if quantile_mode else None,
+        "val_quantiles": val_outputs if quantile_mode else None,
+        "test_quantiles": test_outputs if quantile_mode else None,
+        "quantile_levels": quantiles if quantile_mode else None,
         "selected_threshold": selected_threshold,
         "threshold_selection": threshold_selection,
         "threshold_grid": threshold_grid,
@@ -1959,22 +2658,33 @@ def train_command(args: argparse.Namespace) -> None:
     y_train = split["y_train"]
     y_val = split["y_val"]
     y_test = split["y_test"]
+    quantile_mode = is_quantile_loss(train_config.loss_type)
+    quantiles = parse_quantile_levels(train_config.quantiles)
+    y_train_target = np.asarray(split["returns_train"] if quantile_mode else y_train, dtype=np.float32)
+    y_val_target = np.asarray(split["returns_val"] if quantile_mode else y_val, dtype=np.float32)
+    y_test_target = np.asarray(split["returns_test"] if quantile_mode else y_test, dtype=np.float32)
 
     train_loader = make_loader(
         X_train,
-        y_train,
+        y_train_target,
         batch_size=args.batch_size,
         shuffle=True,
     )
+    train_eval_loader = make_loader(
+        X_train,
+        y_train_target,
+        batch_size=args.batch_size,
+        shuffle=False,
+    )
     val_loader = make_loader(
         X_val,
-        y_val,
+        y_val_target,
         batch_size=args.batch_size,
         shuffle=False,
     )
     test_loader = make_loader(
         X_test,
-        y_test,
+        y_test_target,
         batch_size=args.batch_size,
         shuffle=False,
     )
@@ -1984,6 +2694,7 @@ def train_command(args: argparse.Namespace) -> None:
         hidden_dim=args.hidden_dim,
         num_layers=args.num_layers,
         dropout=args.dropout,
+        output_dim=len(quantiles) if quantile_mode else 1,
     )
 
     model = GapEventLSTM(model_config)
@@ -2012,19 +2723,30 @@ def train_command(args: argparse.Namespace) -> None:
         device=device,
     )
 
-    val_logits, val_y = evaluate_logits(model, val_loader, device)
-    calibrator = fit_platt_calibrator(val_logits, val_y)
+    val_outputs, _ = evaluate_logits(model, val_loader, device)
 
-    train_logits, train_y = evaluate_logits(model, train_loader, device)
-    test_logits, test_y = evaluate_logits(model, test_loader, device)
+    train_outputs, _ = evaluate_logits(model, train_eval_loader, device)
+    test_outputs, _ = evaluate_logits(model, test_loader, device)
 
-    train_prob = calibrated_probabilities(train_logits, calibrator)
-    val_prob = calibrated_probabilities(val_logits, calibrator)
-    test_prob = calibrated_probabilities(test_logits, calibrator)
+    if quantile_mode:
+        calibrator = None
+        train_prob = quantile_event_probabilities(train_outputs, quantiles, args.event_threshold, args.event_direction)
+        val_prob = quantile_event_probabilities(val_outputs, quantiles, args.event_threshold, args.event_direction)
+        test_prob = quantile_event_probabilities(test_outputs, quantiles, args.event_threshold, args.event_direction)
+    else:
+        calibrator = fit_platt_calibrator(val_outputs, y_val)
+        train_prob = calibrated_probabilities(train_outputs, calibrator)
+        val_prob = calibrated_probabilities(val_outputs, calibrator)
+        test_prob = calibrated_probabilities(test_outputs, calibrator)
+
+    train_y = np.asarray(y_train, dtype=int)
+    val_y = np.asarray(y_val, dtype=int)
+    test_y = np.asarray(y_test, dtype=int)
     selected_threshold, threshold_selection, threshold_grid = select_decision_threshold(
         y_val=val_y,
         val_probabilities=val_prob,
         args=args,
+        sample_info=split["sample_info_val"],
     )
 
     metrics = {
@@ -2032,6 +2754,16 @@ def train_command(args: argparse.Namespace) -> None:
         "val": compute_metrics(val_y, val_prob, selected_threshold),
         "test": compute_metrics(test_y, test_prob, selected_threshold),
         "threshold_selection": threshold_selection,
+        "model_objective": {
+            "loss_type": args.loss_type,
+            "quantiles": list(quantiles) if quantile_mode else None,
+            "quantile_target": "target_window_return" if quantile_mode else None,
+            "event_score": (
+                "interpolated_probability_from_predicted_return_quantiles"
+                if quantile_mode
+                else "calibrated_sigmoid_event_probability"
+            ),
+        },
         "event_definition": {
             "direction": args.event_direction,
             "threshold": args.event_threshold,
@@ -2043,6 +2775,12 @@ def train_command(args: argparse.Namespace) -> None:
             "up_means": "any selected future return in the horizon >= threshold",
         },
     }
+    metrics["test_short_pnl"] = evaluate_short_trade_pnl(
+        sample_info=split["sample_info_test"],
+        probabilities=test_prob,
+        decision_threshold=selected_threshold,
+        args=args,
+    )
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2076,6 +2814,9 @@ def train_command(args: argparse.Namespace) -> None:
         y_true=y_test,
         probabilities=test_prob,
         decision_threshold=selected_threshold,
+        short_pnl_args=args,
+        quantile_predictions=test_outputs if quantile_mode else None,
+        quantile_levels=quantiles if quantile_mode else None,
     )
 
     print("\nMetriken:", flush=True)
@@ -2118,6 +2859,7 @@ def walk_forward_command(args: argparse.Namespace) -> None:
     X = prepared["X"]
     y = prepared["y"]
     dates = pd.DatetimeIndex(prepared["dates"])
+    target_returns = prepared["target_returns"]
     sample_info = prepared["sample_info"]
     feature_cols = prepared["feature_cols"]
 
@@ -2211,14 +2953,18 @@ def walk_forward_command(args: argparse.Namespace) -> None:
         result = fit_lstm_for_splits(
             X_train_raw=X[train_idx],
             y_train=y[train_idx],
+            returns_train=target_returns[train_idx],
             X_val_raw=X[val_idx],
             y_val=y[val_idx],
+            returns_val=target_returns[val_idx],
             X_test_raw=X[test_idx],
             y_test=y[test_idx],
+            returns_test=target_returns[test_idx],
             feature_cols=feature_cols,
             args=args,
             train_config=train_config,
             device=device,
+            sample_info_val=sample_info.iloc[val_idx],
         )
 
         test_prob = result["test_prob"]
@@ -2230,10 +2976,18 @@ def walk_forward_command(args: argparse.Namespace) -> None:
             probabilities=test_prob,
             decision_threshold=selected_threshold,
             fold_number=fold_number,
+            quantile_predictions=result.get("test_quantiles"),
+            quantile_levels=result.get("quantile_levels"),
         )
         fold_predictions.insert(1, "test_window_start", str(test_start))
         fold_predictions.insert(2, "test_window_end", str(test_end))
         fold_predictions.insert(3, "selected_threshold", selected_threshold)
+        fold_predictions = build_short_trade_pnl_frame(
+            sample_info=fold_predictions,
+            probabilities=test_prob,
+            decision_threshold=selected_threshold,
+            args=args,
+        )
         prediction_frames.append(fold_predictions)
         threshold_grid = result["threshold_grid"].copy()
         threshold_grid.insert(0, "fold", fold_number)
@@ -2249,6 +3003,7 @@ def walk_forward_command(args: argparse.Namespace) -> None:
             interval=args.interval,
             horizon_bars=prediction_horizon_bars,
         )
+        fold_short_pnl = short_trade_pnl_summary(fold_predictions)
         fold_row: Dict[str, Any] = {
             "fold": fold_number,
             "test_start": str(test_start),
@@ -2271,6 +3026,7 @@ def walk_forward_command(args: argparse.Namespace) -> None:
         }
         fold_row.update(flatten_metric_row("test", test_metrics))
         fold_row.update({f"episode_{key}": value for key, value in episode_metrics.items()})
+        fold_row.update(fold_short_pnl)
         fold_rows.append(fold_row)
         last_result = result
 
@@ -2278,6 +3034,7 @@ def walk_forward_command(args: argparse.Namespace) -> None:
             f"  Test: event_rate={fold_row['test_event_rate']:.4f}, "
             f"mean_prob={test_metrics['mean_probability']:.4f}, "
             f"F1={test_metrics['f1']:.4f}, "
+            f"short_net_pnl={format_log_amount(fold_short_pnl['short_total_net_pnl'])}, "
             f"threshold={selected_threshold:.4f}, "
             f"CM(tn/fp/fn/tp)={cm['tn']}/{cm['fp']}/{cm['fn']}/{cm['tp']}",
             flush=True,
@@ -2293,6 +3050,7 @@ def walk_forward_command(args: argparse.Namespace) -> None:
 
     predictions = pd.concat(prediction_frames, ignore_index=True)
     fold_summary = pd.DataFrame(fold_rows)
+    aggregate_short_pnl = short_trade_pnl_summary(predictions)
     aggregate_metrics = compute_metrics_from_predictions(
         predictions["event"].to_numpy(dtype=int),
         predictions["event_probability"].to_numpy(dtype=float),
@@ -2346,23 +3104,9 @@ def walk_forward_command(args: argparse.Namespace) -> None:
     pd.DataFrame(episode_rows).to_csv(episode_path, index=False)
 
     metrics_payload = {
-        "params": {
-            "train_years": args.train_years,
-            "test_months": args.test_months,
-            "step_months": args.step_months,
-            "event_threshold": args.event_threshold,
-            "prediction_days": args.prediction_days,
-            "prediction_horizon_bars": prediction_horizon_bars,
-            "return_mode": args.return_mode,
-            "decision_threshold": args.decision_threshold,
-            "threshold_mode": args.threshold_mode,
-            "target_recall": args.target_recall,
-            "top_rate": args.top_rate,
-            "max_alert_rate": args.max_alert_rate,
-            "loss_type": args.loss_type,
-            "focal_gamma": args.focal_gamma,
-        },
+        "params": walk_forward_params_payload(args, prediction_horizon_bars),
         "aggregate": aggregate_metrics,
+        "aggregate_short_pnl": aggregate_short_pnl,
         "aggregate_event_episodes": aggregate_episode_metrics,
         "folds": fold_rows,
         "skipped_folds": skipped_rows,
@@ -2419,6 +3163,12 @@ def validate_walk_forward_like_args(args: argparse.Namespace) -> None:
         raise ValueError("--val-frac muss im Intervall (0, 1) liegen.")
     if args.min_train_samples <= 0 or args.min_val_samples <= 0 or args.min_test_samples <= 0:
         raise ValueError("--min-*-samples muessen strikt positiv sein.")
+    if getattr(args, "short_notional", DEFAULT_SHORT_NOTIONAL) < 0:
+        raise ValueError("--short-notional muss nicht-negativ sein.")
+    if getattr(args, "short_cost_bps", DEFAULT_SHORT_COST_BPS) < 0:
+        raise ValueError("--short-cost-bps muss nicht-negativ sein.")
+    if getattr(args, "short_cooldown_hours", DEFAULT_SHORT_COOLDOWN_HOURS) < 0:
+        raise ValueError("--short-cooldown-hours muss nicht-negativ sein.")
 
 
 def walk_forward_params_payload(args: argparse.Namespace, prediction_horizon_bars: int) -> Dict[str, Any]:
@@ -2452,6 +3202,14 @@ def walk_forward_params_payload(args: argparse.Namespace, prediction_horizon_bar
         "grad_clip_norm": args.grad_clip_norm,
         "loss_type": args.loss_type,
         "focal_gamma": args.focal_gamma,
+        "quantiles": list(parse_quantile_levels(getattr(args, "quantiles", DEFAULT_QUANTILES))),
+        "short_notional": getattr(args, "short_notional", DEFAULT_SHORT_NOTIONAL),
+        "short_cost_bps": getattr(args, "short_cost_bps", DEFAULT_SHORT_COST_BPS),
+        "short_cooldown_hours": getattr(args, "short_cooldown_hours", DEFAULT_SHORT_COOLDOWN_HOURS),
+        "short_size_mode": getattr(args, "short_size_mode", DEFAULT_SHORT_SIZE_MODE),
+        "short_min_fraction": getattr(args, "short_min_fraction", DEFAULT_SHORT_MIN_FRACTION),
+        "short_max_fraction": getattr(args, "short_max_fraction", DEFAULT_SHORT_MAX_FRACTION),
+        "short_size_power": getattr(args, "short_size_power", DEFAULT_SHORT_SIZE_POWER),
         "seed": args.seed,
     }
 
@@ -2512,14 +3270,26 @@ def build_hpo_search_space(args: argparse.Namespace) -> Dict[str, List[Any]]:
         "threshold_mode": parse_choice_options(
             args.hpo_threshold_modes,
             "--hpo-threshold-modes",
-            ["fixed", "best-f1", "best-f2", "target-recall", "top-rate"],
+            ["fixed", "best-f1", "best-f2", "target-recall", "top-rate", "best-short-pnl"],
         ),
         "decision_threshold": parse_float_options(args.hpo_decision_thresholds, "--hpo-decision-thresholds", 0.0, 1.0),
         "target_recall": parse_float_options(args.hpo_target_recalls, "--hpo-target-recalls", 0.0, 1.0),
         "top_rate": parse_float_options(args.hpo_top_rates, "--hpo-top-rates", 0.0, 1.0, False),
         "max_alert_rate": parse_float_options(args.hpo_max_alert_rates, "--hpo-max-alert-rates", 0.0, 1.0, False),
-        "loss_type": parse_choice_options(args.hpo_loss_types, "--hpo-loss-types", ["weighted-bce", "focal"]),
+        "loss_type": parse_choice_options(
+            args.hpo_loss_types,
+            "--hpo-loss-types",
+            ["weighted-bce", "focal", "multi-quantile"],
+        ),
         "focal_gamma": parse_float_options(args.hpo_focal_gammas, "--hpo-focal-gammas", 0.0, None),
+        "short_size_mode": parse_choice_options(
+            args.hpo_short_size_modes,
+            "--hpo-short-size-modes",
+            ["lopez-de-prado", "linear", "convex", "sqrt"],
+        ),
+        "short_min_fraction": parse_float_options(args.hpo_short_min_fractions, "--hpo-short-min-fractions", 0.0, None),
+        "short_max_fraction": parse_float_options(args.hpo_short_max_fractions, "--hpo-short-max-fractions", 0.0, None),
+        "short_size_power": parse_float_options(args.hpo_short_size_powers, "--hpo-short-size-powers", 0.0, None, False),
     }
 
 
@@ -2558,6 +3328,7 @@ def run_hpo_walk_forward_trial(
     X = prepared["X"]
     y = prepared["y"]
     dates = pd.DatetimeIndex(prepared["dates"])
+    target_returns = prepared["target_returns"]
     sample_info = prepared["sample_info"]
     feature_cols = prepared["feature_cols"]
 
@@ -2640,14 +3411,18 @@ def run_hpo_walk_forward_trial(
         result = fit_lstm_for_splits(
             X_train_raw=X[train_idx],
             y_train=y[train_idx],
+            returns_train=target_returns[train_idx],
             X_val_raw=X[val_idx],
             y_val=y[val_idx],
+            returns_val=target_returns[val_idx],
             X_test_raw=X[test_idx],
             y_test=y[test_idx],
+            returns_test=target_returns[test_idx],
             feature_cols=feature_cols,
             args=args,
             train_config=train_config,
             device=device,
+            sample_info_val=sample_info.iloc[val_idx],
         )
 
         test_prob = result["test_prob"]
@@ -2659,10 +3434,18 @@ def run_hpo_walk_forward_trial(
             probabilities=test_prob,
             decision_threshold=selected_threshold,
             fold_number=fold_number,
+            quantile_predictions=result.get("test_quantiles"),
+            quantile_levels=result.get("quantile_levels"),
         )
         fold_predictions.insert(1, "test_window_start", str(test_start))
         fold_predictions.insert(2, "test_window_end", str(reported_test_end))
         fold_predictions.insert(3, "selected_threshold", selected_threshold)
+        fold_predictions = build_short_trade_pnl_frame(
+            sample_info=fold_predictions,
+            probabilities=test_prob,
+            decision_threshold=selected_threshold,
+            args=args,
+        )
         prediction_frames.append(fold_predictions)
 
         threshold_grid = result["threshold_grid"].copy()
@@ -2678,6 +3461,7 @@ def run_hpo_walk_forward_trial(
             interval=args.interval,
             horizon_bars=prediction_horizon_bars,
         )
+        fold_short_pnl = short_trade_pnl_summary(fold_predictions)
         fold_row: Dict[str, Any] = {
             "fold": fold_number,
             "test_start": str(test_start),
@@ -2700,6 +3484,7 @@ def run_hpo_walk_forward_trial(
         }
         fold_row.update(flatten_metric_row("test", test_metrics))
         fold_row.update({f"episode_{key}": value for key, value in episode_metrics.items()})
+        fold_row.update(fold_short_pnl)
         fold_rows.append(fold_row)
 
         if args.max_folds is not None and fold_number >= int(args.max_folds):
@@ -2713,6 +3498,7 @@ def run_hpo_walk_forward_trial(
     predictions = pd.concat(prediction_frames, ignore_index=True)
     fold_summary = pd.DataFrame(fold_rows)
     threshold_grid_summary = pd.concat(threshold_grid_frames, ignore_index=True)
+    aggregate_short_pnl = short_trade_pnl_summary(predictions)
     aggregate_metrics = compute_metrics_from_predictions(
         predictions["event"].to_numpy(dtype=int),
         predictions["event_probability"].to_numpy(dtype=float),
@@ -2750,6 +3536,7 @@ def run_hpo_walk_forward_trial(
         "confusion": pd.DataFrame(confusion_rows),
         "event_episodes": pd.DataFrame(episode_rows),
         "aggregate_metrics": aggregate_metrics,
+        "aggregate_short_pnl": aggregate_short_pnl,
         "aggregate_event_episodes": aggregate_episode_metrics,
         "fold_rows": fold_rows,
         "skipped_rows": skipped_rows,
@@ -2780,6 +3567,7 @@ def hpo_command(args: argparse.Namespace) -> None:
         )
     if args.hpo_trials <= 0:
         raise ValueError("--hpo-trials muss strikt positiv sein.")
+    validate_hpo_objective_args(args)
 
     prediction_horizon_bars = resolve_prediction_horizon_bars(
         interval=args.interval,
@@ -2797,14 +3585,20 @@ def hpo_command(args: argparse.Namespace) -> None:
 
     print("HPO fuer Gap-Event-LSTM:", flush=True)
     print("  Optimizer: Optuna TPESampler", flush=True)
-    print("  Objective: pooled F1 ueber alle HPO-Walk-Forward-Predictions", flush=True)
+    print("  Objective: robuste Short-Trade-Netto-PnL nach Penalties", flush=True)
+    print(
+        f"  Penalties: min_short_trades={args.min_hpo_short_trades}, "
+        f"min_event_recall={args.min_hpo_event_recall:g}, "
+        f"negative_fold_pnl_penalty={args.hpo_negative_fold_pnl_penalty:g}",
+        flush=True,
+    )
     print("  Zeitraum: ganzer verfuegbarer OHLCV-Zeitraum", flush=True)
     print("  Hinweis: Das ist bewusst nicht streng out-of-sample fuer die Hyperparameterwahl.", flush=True)
     print(f"  Trials: {args.hpo_trials}", flush=True)
     print(f"  Device: {device}", flush=True)
 
     trial_rows: List[Dict[str, Any]] = []
-    best_key: Optional[Tuple[float, float, float]] = None
+    best_key: Optional[Tuple[float, float, float, float, float]] = None
     best_result: Optional[Dict[str, Any]] = None
     best_args: Optional[argparse.Namespace] = None
     best_params: Optional[Dict[str, Any]] = None
@@ -2867,12 +3661,26 @@ def hpo_command(args: argparse.Namespace) -> None:
             )
 
             aggregate_metrics = result["aggregate_metrics"]
+            aggregate_short_pnl = result["aggregate_short_pnl"]
             aggregate_cm = aggregate_metrics["confusion_matrix"]
             objective_f1 = float(aggregate_metrics["f1"])
+            objective_components = hpo_objective_components(
+                aggregate_short_pnl=aggregate_short_pnl,
+                aggregate_metrics=aggregate_metrics,
+                fold_summary=result["fold_summary"],
+                args=trial_args,
+            )
+            objective_value = float(objective_components["objective_value"])
+            objective_short_net_pnl = float(objective_components["objective_short_net_pnl"])
             precision = float(aggregate_metrics["precision"])
             recall = float(aggregate_metrics["recall"])
-            candidate_key = (objective_f1, recall, precision)
-            trial.report(objective_f1, step=0)
+            candidate_key = (objective_value, objective_short_net_pnl, objective_f1, recall, precision)
+            trial.report(objective_value, step=0)
+            trial.set_user_attr("objective_value", objective_value)
+            trial.set_user_attr("objective_total_penalty", objective_components["objective_total_penalty"])
+            trial.set_user_attr("short_total_net_pnl", objective_short_net_pnl)
+            trial.set_user_attr("short_trades", aggregate_short_pnl["short_trades"])
+            trial.set_user_attr("short_average_size_fraction", aggregate_short_pnl["short_average_size_fraction"])
             trial.set_user_attr("precision", precision)
             trial.set_user_attr("recall", recall)
             trial.set_user_attr("folds", len(result["fold_rows"]))
@@ -2883,7 +3691,9 @@ def hpo_command(args: argparse.Namespace) -> None:
 
             row.update(
                 {
-                    "objective_f1": objective_f1,
+                    "objective_value": objective_value,
+                    "objective_short_net_pnl": objective_short_net_pnl,
+                    "objective_f1_tiebreaker": objective_f1,
                     "aggregate_precision": precision,
                     "aggregate_recall": recall,
                     "aggregate_positive_rate": aggregate_metrics["positive_rate"],
@@ -2900,7 +3710,9 @@ def hpo_command(args: argparse.Namespace) -> None:
                     "tp": aggregate_cm["tp"],
                 }
             )
+            row.update(objective_components)
             row.update(flatten_metric_row("aggregate", aggregate_metrics))
+            row.update({f"aggregate_{key}": value for key, value in aggregate_short_pnl.items()})
 
             if best_key is None or candidate_key > best_key:
                 best_key = candidate_key
@@ -2918,16 +3730,20 @@ def hpo_command(args: argparse.Namespace) -> None:
 
             print(
                 f"  Trial {trial_number}/{args.hpo_trials}: "
+                f"objective={format_log_amount(objective_value)}, "
+                f"short_net_pnl={format_log_amount(objective_short_net_pnl)}, "
+                f"penalty={format_log_amount(objective_components['objective_total_penalty'])}, "
+                f"shorts={aggregate_short_pnl['short_trades']:.0f}, "
                 f"F1={objective_f1:.4f}, precision={precision:.4f}, recall={recall:.4f}, "
                 f"folds={len(result['fold_rows'])}, params={params}",
                 flush=True,
             )
-            value = objective_f1
+            value = objective_value
         except Exception as exc:
             row["status"] = "failed"
             row["error"] = str(exc)
             print(f"  Trial {trial_number}/{args.hpo_trials}: failed ({exc})", flush=True)
-            value = -1.0
+            value = -1.0e18
 
         trial_rows.append(row)
         pd.DataFrame(trial_rows).to_csv(trials_path, index=False)
@@ -2950,15 +3766,22 @@ def hpo_command(args: argparse.Namespace) -> None:
     output_paths = write_hpo_best_outputs(best_result, out_dir)
     best_metrics_path = out_dir / "hpo_best_metrics.json"
     best_params_path = out_dir / "hpo_best_params.json"
+    best_objective_components = hpo_objective_components(
+        aggregate_short_pnl=best_result["aggregate_short_pnl"],
+        aggregate_metrics=best_result["aggregate_metrics"],
+        fold_summary=best_result["fold_summary"],
+        args=best_args,
+    )
 
     best_metrics_payload = {
         "hpo": {
-            "objective": "pooled_f1_across_all_hpo_folds",
+            "objective": "robust_short_trade_net_pnl_across_all_hpo_folds",
             "optimizer": "optuna",
             "sampler": "TPESampler",
             "trial": best_trial_number,
             "optuna_best_trial_number": int(study.best_trial.number) + 1,
             "optuna_best_value": float(study.best_value),
+            "objective_components": best_objective_components,
             "period": best_hpo_period,
             "uses_full_period": True,
             "lookahead_caveat": (
@@ -2971,6 +3794,7 @@ def hpo_command(args: argparse.Namespace) -> None:
         },
         "params": walk_forward_params_payload(best_args, best_prediction_horizon_bars),
         "aggregate": best_result["aggregate_metrics"],
+        "aggregate_short_pnl": best_result["aggregate_short_pnl"],
         "aggregate_event_episodes": best_result["aggregate_event_episodes"],
         "folds": best_result["fold_rows"],
         "skipped_folds": best_result["skipped_rows"],
@@ -2979,14 +3803,17 @@ def hpo_command(args: argparse.Namespace) -> None:
         json.dump(best_metrics_payload, file, indent=2, ensure_ascii=False)
 
     best_params_payload = {
-        "objective": "pooled_f1_across_all_hpo_folds",
+        "objective": "robust_short_trade_net_pnl_across_all_hpo_folds",
         "optimizer": "optuna",
         "sampler": "TPESampler",
-        "objective_f1": best_key[0],
+        "objective_value": best_key[0],
+        "objective_short_net_pnl": best_key[1],
+        "objective_components": best_objective_components,
         "optuna_best_value": float(study.best_value),
         "optuna_best_trial_number": int(study.best_trial.number) + 1,
-        "objective_recall_tiebreaker": best_key[1],
-        "objective_precision_tiebreaker": best_key[2],
+        "objective_f1_tiebreaker": best_key[2],
+        "objective_recall_tiebreaker": best_key[3],
+        "objective_precision_tiebreaker": best_key[4],
         "trial": best_trial_number,
         "hpo_period": best_hpo_period,
         "uses_full_period": True,
@@ -3001,9 +3828,14 @@ def hpo_command(args: argparse.Namespace) -> None:
         json.dump(best_params_payload, file, indent=2, ensure_ascii=False)
 
     best_cm = best_result["aggregate_metrics"]["confusion_matrix"]
+    best_short_pnl = best_result["aggregate_short_pnl"]
     print("\nHPO abgeschlossen:", flush=True)
     print(f"  Bester Trial: {best_trial_number}", flush=True)
-    print(f"  Pooled F1: {best_key[0]:.6f}", flush=True)
+    print(f"  Objective: {format_log_amount(best_key[0])}", flush=True)
+    print(f"  Short Net PnL: {format_log_amount(best_key[1])}", flush=True)
+    print(f"  Objective Penalty: {format_log_amount(best_objective_components['objective_total_penalty'])}", flush=True)
+    print(f"  Short Trades: {best_short_pnl['short_trades']:.0f}", flush=True)
+    print(f"  Pooled F1: {best_key[2]:.6f}", flush=True)
     print(f"  Aggregate CM(tn/fp/fn/tp): {best_cm['tn']}/{best_cm['fp']}/{best_cm['fn']}/{best_cm['tp']}", flush=True)
     print(f"  Trials: {trials_path}", flush=True)
     print(f"  Optuna Trials: {optuna_trials_path}", flush=True)
@@ -3046,6 +3878,9 @@ def predict_command(args: argparse.Namespace) -> None:
 
     model_config = ModelConfig(**checkpoint["model_config"])
     data_config = data_config_from_checkpoint(checkpoint)
+    train_payload = dict(checkpoint.get("train_config", {}))
+    loss_type = str(train_payload.get("loss_type", DEFAULT_LOSS_TYPE))
+    quantiles = parse_quantile_levels(train_payload.get("quantiles", DEFAULT_QUANTILES))
 
     scaler = scaler_from_checkpoint(checkpoint)
     calibrator = calibrator_from_checkpoint(checkpoint)
@@ -3062,13 +3897,31 @@ def predict_command(args: argparse.Namespace) -> None:
 
     with torch.no_grad():
         xb = torch.as_tensor(X_latest, dtype=torch.float32, device=device)
-        logit = model(xb).detach().cpu().numpy()
+        model_output = model(xb).detach().cpu().numpy()
 
-    probability = float(calibrated_probabilities(logit, calibrator)[0])
+    quantile_payload: Dict[str, float] = {}
+    if is_quantile_loss(loss_type):
+        probability = float(
+            quantile_event_probabilities(
+                model_output,
+                quantiles,
+                data_config.event_threshold,
+                data_config.event_direction,
+            )[0]
+        )
+        output_2d = np.asarray(model_output, dtype=float).reshape(1, -1)
+        quantile_payload = {
+            format_quantile_column(float(quantile)): float(output_2d[0, idx])
+            for idx, quantile in enumerate(quantiles)
+        }
+    else:
+        probability = float(calibrated_probabilities(model_output, calibrator)[0])
 
     result = {
         "last_input_timestamp": str(last_timestamp),
         "event_probability": probability,
+        "loss_type": loss_type,
+        "quantile_predictions": quantile_payload if quantile_payload else None,
         "event_direction": data_config.event_direction,
         "event_threshold": data_config.event_threshold,
         "return_mode": data_config.return_mode,
@@ -3142,6 +3995,57 @@ def add_common_data_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def add_short_execution_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--short-notional",
+        type=float,
+        default=DEFAULT_SHORT_NOTIONAL,
+        help=f"Referenz-Notional fuer PnL-Optimierung je Short. Default: {DEFAULT_SHORT_NOTIONAL:.0f}.",
+    )
+    parser.add_argument(
+        "--short-cost-bps",
+        type=float,
+        default=DEFAULT_SHORT_COST_BPS,
+        help=f"Round-trip Short-Kosten in bps des dynamischen Notionals. Default: {DEFAULT_SHORT_COST_BPS:g}.",
+    )
+    parser.add_argument(
+        "--short-cooldown-hours",
+        type=float,
+        default=DEFAULT_SHORT_COOLDOWN_HOURS,
+        help=f"Mindestabstand zwischen Short-Signalen. Default: {DEFAULT_SHORT_COOLDOWN_HOURS:g}h.",
+    )
+    parser.add_argument(
+        "--short-size-mode",
+        choices=["lopez-de-prado", "linear", "convex", "sqrt"],
+        default=DEFAULT_SHORT_SIZE_MODE,
+        help=(
+            "Dynamische Positionsgroesse als Funktion der Event-Wahrscheinlichkeit. "
+            "Default: lopez-de-prado."
+        ),
+    )
+    parser.add_argument("--short-min-fraction", type=float, default=DEFAULT_SHORT_MIN_FRACTION)
+    parser.add_argument("--short-max-fraction", type=float, default=DEFAULT_SHORT_MAX_FRACTION)
+    parser.add_argument("--short-size-power", type=float, default=DEFAULT_SHORT_SIZE_POWER)
+    parser.add_argument(
+        "--short-threshold-min-trades",
+        type=float,
+        default=DEFAULT_SHORT_THRESHOLD_MIN_TRADES,
+        help=(
+            "Mindestanzahl Validation-Shorts fuer threshold_mode=best-short-pnl; "
+            "fehlende Trades werden bei der Threshold-Wahl penalisiert. Default: 1."
+        ),
+    )
+    parser.add_argument(
+        "--short-threshold-min-recall",
+        type=float,
+        default=None,
+        help=(
+            "Mindest-Validation-Recall fuer threshold_mode=best-short-pnl. "
+            "Default: --min-hpo-event-recall in HPO, sonst 0."
+        ),
+    )
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="LSTM zur Wahrscheinlichkeitsschätzung kurzfristiger Gap-Events aus lokalen OHLCV-Daten."
@@ -3157,6 +4061,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     train_parser = subparsers.add_parser("train", help="Trainiert das LSTM-Modell.")
     add_common_data_args(train_parser)
+    add_short_execution_args(train_parser)
 
     train_parser.add_argument(
         "--sequence-hours",
@@ -3170,7 +4075,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--event-threshold",
         type=float,
         default=DEFAULT_EVENT_THRESHOLD,
-        help=f"Positive Verlust-/Gewinnschwelle, z.B. 0.03 fuer 3%%. Default: {DEFAULT_EVENT_THRESHOLD}.",
+        help=f"Positive Verlust-/Gewinnschwelle, z.B. 0.045 fuer 4.5%%. Default: {DEFAULT_EVENT_THRESHOLD}.",
     )
     train_parser.add_argument(
         "--event-direction",
@@ -3230,7 +4135,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     train_parser.add_argument("--decision-threshold", type=float, default=0.50)
     train_parser.add_argument(
         "--threshold-mode",
-        choices=["fixed", "best-f1", "best-f2", "target-recall", "top-rate"],
+        choices=["fixed", "best-f1", "best-f2", "target-recall", "top-rate", "best-short-pnl"],
         default=DEFAULT_THRESHOLD_MODE,
         help="Wählt den Klassifikations-Threshold nur auf dem Validation-Split. Default: best-f2.",
     )
@@ -3250,11 +4155,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     train_parser.add_argument(
         "--loss-type",
-        choices=["weighted-bce", "focal"],
+        choices=["weighted-bce", "focal", "multi-quantile"],
         default=DEFAULT_LOSS_TYPE,
-        help="Loss-Funktion für seltene Events. Default: focal.",
+        help="Loss-Funktion für seltene Events. Default: multi-quantile.",
     )
     train_parser.add_argument("--focal-gamma", type=float, default=DEFAULT_FOCAL_GAMMA)
+    train_parser.add_argument(
+        "--quantiles",
+        type=str,
+        default=",".join(f"{value:g}" for value in DEFAULT_QUANTILES),
+        help="Kommagetrennte Quantile fuer loss_type=multi-quantile.",
+    )
     train_parser.add_argument("--seed", type=int, default=42)
     train_parser.add_argument(
         "--device",
@@ -3273,6 +4184,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Trainiert rollierend mit 2 Jahren Historie und testet monatlich.",
     )
     add_common_data_args(walk_parser)
+    add_short_execution_args(walk_parser)
     walk_parser.add_argument(
         "--sequence-hours",
         "--sequence-bars",
@@ -3285,7 +4197,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--event-threshold",
         type=float,
         default=DEFAULT_EVENT_THRESHOLD,
-        help=f"Positive Verlust-/Gewinnschwelle, z.B. 0.03 fuer 3%%. Default: {DEFAULT_EVENT_THRESHOLD}.",
+        help=f"Positive Verlust-/Gewinnschwelle, z.B. 0.045 fuer 4.5%%. Default: {DEFAULT_EVENT_THRESHOLD}.",
     )
     walk_parser.add_argument("--event-direction", choices=["down", "up"], default="down")
     walk_parser.add_argument(
@@ -3348,7 +4260,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     walk_parser.add_argument("--decision-threshold", type=float, default=0.50)
     walk_parser.add_argument(
         "--threshold-mode",
-        choices=["fixed", "best-f1", "best-f2", "target-recall", "top-rate"],
+        choices=["fixed", "best-f1", "best-f2", "target-recall", "top-rate", "best-short-pnl"],
         default=DEFAULT_THRESHOLD_MODE,
         help="Wählt den Klassifikations-Threshold nur auf dem Validation-Fenster. Default: best-f2.",
     )
@@ -3368,11 +4280,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     walk_parser.add_argument(
         "--loss-type",
-        choices=["weighted-bce", "focal"],
+        choices=["weighted-bce", "focal", "multi-quantile"],
         default=DEFAULT_LOSS_TYPE,
-        help="Loss-Funktion für seltene Events. Default: focal.",
+        help="Loss-Funktion für seltene Events. Default: multi-quantile.",
     )
     walk_parser.add_argument("--focal-gamma", type=float, default=DEFAULT_FOCAL_GAMMA)
+    walk_parser.add_argument(
+        "--quantiles",
+        type=str,
+        default=",".join(f"{value:g}" for value in DEFAULT_QUANTILES),
+        help="Kommagetrennte Quantile fuer loss_type=multi-quantile.",
+    )
     walk_parser.add_argument("--seed", type=int, default=42)
     walk_parser.add_argument(
         "--device",
@@ -3388,14 +4306,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     hpo_parser = subparsers.add_parser(
         "hpo",
-        help="Optuna-HPO auf dem ganzen Zeitraum mit pooled F1 als Objective.",
+        help="Optuna-HPO auf dem ganzen Zeitraum mit robuster Short-Trade-PnL als Objective.",
     )
     add_common_data_args(hpo_parser)
+    add_short_execution_args(hpo_parser)
     hpo_parser.add_argument(
         "--event-threshold",
         type=float,
         default=DEFAULT_EVENT_THRESHOLD,
-        help=f"Positive Verlust-/Gewinnschwelle, z.B. 0.03 fuer 3%%. Default: {DEFAULT_EVENT_THRESHOLD}.",
+        help=f"Positive Verlust-/Gewinnschwelle, z.B. 0.045 fuer 4.5%%. Default: {DEFAULT_EVENT_THRESHOLD}.",
     )
     hpo_parser.add_argument("--event-direction", choices=["down", "up"], default="down")
     hpo_parser.add_argument(
@@ -3479,6 +4398,50 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     hpo_parser.add_argument("--hpo-seed", type=int, default=DEFAULT_HPO_SEED)
     hpo_parser.add_argument(
+        "--min-hpo-short-trades",
+        type=int,
+        default=DEFAULT_HPO_MIN_SHORT_TRADES,
+        help=(
+            "Mindestanzahl Short-Trades fuer das robuste HPO-Objective; "
+            "fehlende Trades werden penalisiert. Default: 50."
+        ),
+    )
+    hpo_parser.add_argument(
+        "--min-hpo-event-recall",
+        type=float,
+        default=DEFAULT_HPO_MIN_EVENT_RECALL,
+        help=(
+            "Mindest-Event-Recall fuer das robuste HPO-Objective; "
+            "fehlender Recall wird penalisiert. Default: 0.02."
+        ),
+    )
+    hpo_parser.add_argument(
+        "--hpo-missing-short-trade-penalty",
+        type=float,
+        default=None,
+        help=(
+            "USDT-Penalty je fehlendem Short-Trade. Default: ein Roundtrip-Kostenbetrag "
+            "des Referenz-Notionals, mindestens 1 USDT."
+        ),
+    )
+    hpo_parser.add_argument(
+        "--hpo-missing-event-recall-penalty",
+        type=float,
+        default=None,
+        help=(
+            "USDT-Penalty je 1.0 fehlendem Event-Recall. Default: --short-notional."
+        ),
+    )
+    hpo_parser.add_argument(
+        "--hpo-negative-fold-pnl-penalty",
+        type=float,
+        default=DEFAULT_HPO_NEGATIVE_FOLD_PNL_PENALTY,
+        help=(
+            "Zusatzpenalty als Anteil der Summe negativer Fold-Short-PnLs. "
+            f"Default: {DEFAULT_HPO_NEGATIVE_FOLD_PNL_PENALTY:g}."
+        ),
+    )
+    hpo_parser.add_argument(
         "--hpo-sequence-bars",
         type=str,
         default="30,42,84",
@@ -3493,15 +4456,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     hpo_parser.add_argument(
         "--hpo-threshold-modes",
         type=str,
-        default="best-f1,best-f2,target-recall",
-        help="Kommagetrennte Threshold-Modi fuer HPO.",
+        default="best-short-pnl",
+        help="Kommagetrennte Threshold-Modi fuer HPO. Default: best-short-pnl.",
     )
     hpo_parser.add_argument("--hpo-decision-thresholds", type=str, default="0.5")
     hpo_parser.add_argument("--hpo-target-recalls", type=str, default="0.3,0.5,0.7")
     hpo_parser.add_argument("--hpo-top-rates", type=str, default="0.05,0.1,0.2")
     hpo_parser.add_argument("--hpo-max-alert-rates", type=str, default="0.2,0.3,0.4")
-    hpo_parser.add_argument("--hpo-loss-types", type=str, default="weighted-bce,focal")
+    hpo_parser.add_argument("--hpo-loss-types", type=str, default="multi-quantile")
     hpo_parser.add_argument("--hpo-focal-gammas", type=str, default="1.0,2.0")
+    hpo_parser.add_argument(
+        "--quantiles",
+        type=str,
+        default=",".join(f"{value:g}" for value in DEFAULT_QUANTILES),
+        help="Kommagetrennte Quantile fuer loss_type=multi-quantile.",
+    )
+    hpo_parser.add_argument("--hpo-short-size-modes", type=str, default="lopez-de-prado")
+    hpo_parser.add_argument("--hpo-short-min-fractions", type=str, default="0")
+    hpo_parser.add_argument("--hpo-short-max-fractions", type=str, default="0.1,0.25,0.5")
+    hpo_parser.add_argument("--hpo-short-size-powers", type=str, default="1")
     hpo_parser.add_argument("--out-dir", type=str, default=DEFAULT_HPO_OUTPUT_DIR)
 
     predict_parser = subparsers.add_parser(
@@ -3707,6 +4680,268 @@ class GapEventLSTMTests(unittest.TestCase):
 
         self.assertEqual(tuple(logits.shape), (4,))
 
+    def test_model_forward_multi_quantile_shape(self) -> None:
+        model = GapEventLSTM(
+            ModelConfig(
+                input_dim=5,
+                hidden_dim=8,
+                num_layers=1,
+                dropout=0.1,
+                output_dim=3,
+            )
+        )
+
+        output = model(torch.randn(4, 10, 5))
+
+        self.assertEqual(tuple(output.shape), (4, 3))
+
+    def test_pinball_loss_matches_manual_quantile_loss(self) -> None:
+        predictions = torch.tensor([[0.0, 1.0]], dtype=torch.float32)
+        targets = torch.tensor([0.5], dtype=torch.float32)
+        loss = pinball_loss(predictions, targets, quantiles=(0.1, 0.9))
+
+        self.assertAlmostEqual(float(loss.detach().cpu().item()), 0.05, places=6)
+
+    def test_quantile_event_probability_interpolates_tail_risk(self) -> None:
+        probabilities = quantile_event_probabilities(
+            quantile_predictions=np.asarray([[-0.08, -0.04, 0.0]], dtype=float),
+            quantiles=(0.05, 0.10, 0.50),
+            event_threshold=0.045,
+            event_direction="down",
+        )
+
+        self.assertGreater(float(probabilities[0]), 0.05)
+        self.assertLess(float(probabilities[0]), 0.10)
+
+    def test_short_trade_pnl_uses_fixed_exit_return_not_label_return(self) -> None:
+        sample_info = pd.DataFrame(
+            {
+                "cutoff_timestamp": pd.to_datetime(["2024-01-01 00:00Z"], utc=True),
+                "hedge_return": [0.02],
+                "target_window_return": [-0.10],
+            }
+        )
+        args = argparse.Namespace(
+            short_notional=1_000_000.0,
+            short_cost_bps=10.0,
+            short_cooldown_hours=0.0,
+            short_size_mode="linear",
+            short_min_fraction=1.0,
+            short_max_fraction=1.0,
+            short_size_power=1.0,
+        )
+
+        frame = build_short_trade_pnl_frame(
+            sample_info=sample_info,
+            probabilities=np.asarray([0.8]),
+            decision_threshold=0.5,
+            args=args,
+        )
+
+        self.assertAlmostEqual(float(frame["short_net_pnl"].iloc[0]), -21_000.0)
+
+    def test_dynamic_short_size_increases_with_probability(self) -> None:
+        args = argparse.Namespace(
+            short_size_mode="linear",
+            short_min_fraction=0.0,
+            short_max_fraction=1.0,
+            short_size_power=1.0,
+        )
+
+        low = short_position_size_fraction(0.60, 0.50, args)
+        high = short_position_size_fraction(0.90, 0.50, args)
+
+        self.assertGreater(high, low)
+        self.assertAlmostEqual(low, 0.2)
+        self.assertAlmostEqual(high, 0.8)
+
+    def test_lopez_de_prado_short_size_formula(self) -> None:
+        args = argparse.Namespace(
+            short_size_mode="lopez-de-prado",
+            short_min_fraction=0.0,
+            short_max_fraction=1.0,
+            short_size_power=1.0,
+        )
+        probability = 0.90
+        z_score = (probability - 0.5) / math.sqrt(probability * (1.0 - probability))
+        expected = math.erf(z_score / math.sqrt(2.0))
+
+        size = short_position_size_fraction(probability, 0.50, args)
+
+        self.assertAlmostEqual(size, expected)
+        self.assertGreater(size, 0.8)
+
+    def test_lopez_de_prado_short_size_uses_decision_threshold_for_rare_events(self) -> None:
+        args = argparse.Namespace(
+            short_size_mode="lopez-de-prado",
+            short_min_fraction=0.0,
+            short_max_fraction=1.0,
+            short_size_power=1.0,
+        )
+
+        below_half = short_position_size_fraction(0.20, 0.10, args)
+        at_threshold = short_position_size_fraction(0.10, 0.10, args)
+
+        self.assertGreater(below_half, 0.0)
+        self.assertAlmostEqual(at_threshold, 0.0)
+
+    def test_format_log_amount_uses_apostrophe_thousands_separator(self) -> None:
+        self.assertEqual(format_log_amount(-19897.49), "-19'897.49")
+        self.assertEqual(format_log_amount(1234567.8), "1'234'567.80")
+
+    def test_best_short_pnl_threshold_uses_validation_execution_pnl(self) -> None:
+        sample_info = pd.DataFrame(
+            {
+                "cutoff_timestamp": pd.to_datetime(
+                    ["2024-01-01 00:00Z", "2024-01-02 00:00Z"],
+                    utc=True,
+                ),
+                "hedge_return": [0.02, -0.05],
+            }
+        )
+        args = argparse.Namespace(
+            threshold_mode="best-short-pnl",
+            threshold_grid="0.5,0.8",
+            max_alert_rate=1.0,
+            decision_threshold=0.5,
+            target_recall=0.5,
+            top_rate=0.5,
+            short_notional=1_000_000.0,
+            short_cost_bps=10.0,
+            short_cooldown_hours=0.0,
+            short_size_mode="linear",
+            short_min_fraction=1.0,
+            short_max_fraction=1.0,
+            short_size_power=1.0,
+        )
+
+        selected, selection, grid = select_decision_threshold(
+            y_val=np.asarray([0, 1]),
+            val_probabilities=np.asarray([0.6, 0.9]),
+            args=args,
+            sample_info=sample_info,
+        )
+
+        self.assertAlmostEqual(selected, 0.8)
+        self.assertEqual(
+            selection["selection_reason"],
+            "max_validation_robust_short_pnl_min_trade_recall_alert_capped",
+        )
+        self.assertIn("short_total_net_pnl", grid.columns)
+        self.assertIn("short_threshold_objective", grid.columns)
+
+    def test_best_short_pnl_threshold_penalizes_no_trade_threshold(self) -> None:
+        sample_info = pd.DataFrame(
+            {
+                "cutoff_timestamp": pd.to_datetime(["2024-01-01 00:00Z"], utc=True),
+                "hedge_return": [0.0001],
+            }
+        )
+        args = argparse.Namespace(
+            threshold_mode="best-short-pnl",
+            threshold_grid="0.5,0.9",
+            max_alert_rate=1.0,
+            decision_threshold=0.5,
+            target_recall=0.5,
+            top_rate=0.5,
+            short_notional=1_000_000.0,
+            short_cost_bps=0.0,
+            short_cooldown_hours=0.0,
+            short_size_mode="linear",
+            short_min_fraction=1.0,
+            short_max_fraction=1.0,
+            short_size_power=1.0,
+            short_threshold_min_trades=1.0,
+            short_threshold_min_recall=0.0,
+            hpo_missing_short_trade_penalty=1_000.0,
+            hpo_missing_event_recall_penalty=None,
+        )
+
+        selected, _, grid = select_decision_threshold(
+            y_val=np.asarray([0]),
+            val_probabilities=np.asarray([0.6]),
+            args=args,
+            sample_info=sample_info,
+        )
+
+        selected_row = grid.loc[np.isclose(grid["threshold"], selected)].iloc[0]
+        no_trade_row = grid.loc[np.isclose(grid["threshold"], 0.9)].iloc[0]
+        self.assertAlmostEqual(selected, 0.5)
+        self.assertGreater(
+            float(selected_row["short_threshold_objective"]),
+            float(no_trade_row["short_threshold_objective"]),
+        )
+
+    def test_hpo_objective_penalizes_sparse_positive_pnl(self) -> None:
+        args = argparse.Namespace(
+            short_notional=1_000_000.0,
+            short_cost_bps=10.0,
+            short_cooldown_hours=24.0,
+            min_hpo_short_trades=50,
+            min_hpo_event_recall=0.02,
+            hpo_missing_short_trade_penalty=None,
+            hpo_missing_event_recall_penalty=None,
+            hpo_negative_fold_pnl_penalty=0.0,
+        )
+
+        sparse = hpo_objective_components(
+            aggregate_short_pnl={"short_total_net_pnl": 1_953.17, "short_trades": 5.0},
+            aggregate_metrics={"recall": 0.0068},
+            fold_summary=pd.DataFrame(),
+            args=args,
+        )
+        active = hpo_objective_components(
+            aggregate_short_pnl={"short_total_net_pnl": -1_959.38, "short_trades": 384.0},
+            aggregate_metrics={"recall": 0.1049},
+            fold_summary=pd.DataFrame(),
+            args=args,
+        )
+
+        self.assertGreater(float(active["objective_value"]), float(sparse["objective_value"]))
+        self.assertGreater(float(sparse["objective_total_penalty"]), 40_000.0)
+        self.assertAlmostEqual(float(active["objective_total_penalty"]), 0.0)
+
+    def test_hpo_objective_includes_negative_fold_penalty(self) -> None:
+        args = argparse.Namespace(
+            short_notional=1_000_000.0,
+            short_cost_bps=10.0,
+            short_cooldown_hours=24.0,
+            min_hpo_short_trades=0,
+            min_hpo_event_recall=0.0,
+            hpo_missing_short_trade_penalty=None,
+            hpo_missing_event_recall_penalty=None,
+            hpo_negative_fold_pnl_penalty=0.10,
+        )
+        fold_summary = pd.DataFrame({"short_total_net_pnl": [100.0, -200.0, -50.0]})
+
+        components = hpo_objective_components(
+            aggregate_short_pnl={"short_total_net_pnl": 1_000.0, "short_trades": 10.0},
+            aggregate_metrics={"recall": 0.5},
+            fold_summary=fold_summary,
+            args=args,
+        )
+
+        self.assertAlmostEqual(float(components["objective_negative_fold_pnl"]), 250.0)
+        self.assertAlmostEqual(float(components["objective_negative_fold_penalty"]), 25.0)
+        self.assertAlmostEqual(float(components["objective_value"]), 975.0)
+
+    def test_hpo_defaults_keep_zero_min_size_and_cap_max_size(self) -> None:
+        parser = build_arg_parser()
+        args = parser.parse_args(["hpo", "--hpo-trials", "1"])
+        train_args = parser.parse_args(["train"])
+        search_space = build_hpo_search_space(args)
+
+        self.assertAlmostEqual(args.event_threshold, 0.045)
+        self.assertEqual(train_args.loss_type, "multi-quantile")
+        self.assertEqual(search_space["loss_type"], ["multi-quantile"])
+        self.assertEqual(search_space["short_min_fraction"], [0.0])
+        self.assertEqual(search_space["short_max_fraction"], [0.1, 0.25, 0.5])
+        self.assertEqual(args.min_hpo_short_trades, DEFAULT_HPO_MIN_SHORT_TRADES)
+        self.assertAlmostEqual(args.min_hpo_event_recall, DEFAULT_HPO_MIN_EVENT_RECALL)
+        self.assertAlmostEqual(args.hpo_negative_fold_pnl_penalty, DEFAULT_HPO_NEGATIVE_FOLD_PNL_PENALTY)
+        self.assertAlmostEqual(args.short_threshold_min_trades, DEFAULT_SHORT_THRESHOLD_MIN_TRADES)
+        self.assertIsNone(args.short_threshold_min_recall)
+
 
 def run_tests() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(GapEventLSTMTests)
@@ -3722,7 +4957,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if not raw_args:
         print(
             "Keine CLI-Argumente erkannt; starte Optuna-HPO mit den Repo-Defaults "
-            "(50 Trials, BTCUSDT 4h, -3%, 1d, pooled F1).",
+            "(50 Trials, BTCUSDT 4h, -4.5%, 1d, Short-Trade-PnL).",
             flush=True,
         )
         raw_args = ["hpo"]
@@ -3774,7 +5009,7 @@ if __name__ == "__main__":
 #
 # python gap_event_lstm.py train \
 #   --event-direction down \
-#   --event-threshold 0.03 \
+#   --event-threshold 0.045 \
 #   --sequence-bars 42 \
 #   --prediction-days 1 \
 #   --return-mode cumulative \

@@ -39,14 +39,15 @@ DEFAULT_HPO_PREDICTIONS_PATH = "outputs/gap_lstm_hpo/hpo_best_predictions.csv"
 DEFAULT_WALK_FORWARD_PREDICTIONS_PATH = "outputs/gap_lstm_walk_forward/walk_forward_predictions.csv"
 DEFAULT_OUTPUT_DIR = "outputs/gap_lstm_hedge_backtest"
 DEFAULT_HEDGE_HOLD_DAYS = 1.0
+DEFAULT_LSTM_SHORT_MAX_FRACTION = 0.5
 
 DEFAULT_LSTM_SIGNAL_CONFIG: Dict[str, Any] = {
-    "source": "hpo_trial_44",
-    "objective": "pooled_f1",
-    "f1": 0.2801,
-    "precision": 0.2109,
-    "recall": 0.4169,
-    "folds": 81,
+    "source": "gap_event_lstm_multi_quantile",
+    "objective": "robust_short_trade_pnl",
+    "f1": None,
+    "precision": None,
+    "recall": None,
+    "folds": None,
     "sequence_hours": 30,
     "hidden_dim": 64,
     "num_layers": 1,
@@ -54,14 +55,21 @@ DEFAULT_LSTM_SIGNAL_CONFIG: Dict[str, Any] = {
     "batch_size": 1024,
     "learning_rate": 0.001,
     "weight_decay": 0.001,
-    "threshold_mode": "best-f1",
+    "threshold_mode": "best-short-pnl",
     "decision_threshold": 0.5,
     "target_recall": 0.5,
     "top_rate": 0.2,
     "max_alert_rate": 0.4,
-    "loss_type": "focal",
+    "loss_type": gel.DEFAULT_LOSS_TYPE,
     "focal_gamma": 1.0,
+    "quantiles": tuple(gel.DEFAULT_QUANTILES),
+    "short_size_mode": gel.DEFAULT_SHORT_SIZE_MODE,
+    "short_min_fraction": gel.DEFAULT_SHORT_MIN_FRACTION,
+    "short_max_fraction": DEFAULT_LSTM_SHORT_MAX_FRACTION,
+    "short_size_power": gel.DEFAULT_SHORT_SIZE_POWER,
 }
+
+MULTI_QUANTILE_COLUMN_PREFIX = "predicted_q"
 
 PREMIUM_COLUMNS = {
     "analytic": "analytic_premium",
@@ -84,6 +92,7 @@ POSITION_COLUMNS = [
     "hedge_holding_days",
     "hedge_return",
     "label_target_window_return",
+    "short_size_fraction",
     "short_notional",
     "short_gross_pnl",
     "short_cost",
@@ -146,6 +155,26 @@ def build_lstm_walk_forward_args(args: argparse.Namespace) -> argparse.Namespace
         max_alert_rate=args.lstm_max_alert_rate,
         loss_type=args.lstm_loss_type,
         focal_gamma=args.lstm_focal_gamma,
+        quantiles=args.lstm_quantiles,
+        short_notional=args.lstm_short_notional,
+        short_cost_bps=(
+            args.short_cost_bps
+            if args.lstm_short_cost_bps is None
+            else args.lstm_short_cost_bps
+        ),
+        short_cooldown_hours=(
+            args.cooldown_hours
+            if args.lstm_short_cooldown_hours is None
+            else args.lstm_short_cooldown_hours
+        ),
+        short_size_mode=args.lstm_short_size_mode,
+        short_min_fraction=args.lstm_short_min_fraction,
+        short_max_fraction=args.lstm_short_max_fraction,
+        short_size_power=args.lstm_short_size_power,
+        short_threshold_min_trades=args.lstm_short_threshold_min_trades,
+        short_threshold_min_recall=args.lstm_short_threshold_min_recall,
+        hpo_missing_short_trade_penalty=None,
+        hpo_missing_event_recall_penalty=None,
         seed=args.lstm_seed,
         device=args.lstm_device,
         verbose_epochs=args.lstm_verbose_epochs,
@@ -255,6 +284,14 @@ def parse_bool_series(values: pd.Series) -> pd.Series:
     return values.astype(str).str.strip().str.lower().isin({"true", "1", "yes", "y"})
 
 
+def multi_quantile_columns(frame: pd.DataFrame) -> List[str]:
+    return sorted(
+        column
+        for column in frame.columns
+        if str(column).startswith(MULTI_QUANTILE_COLUMN_PREFIX)
+    )
+
+
 def load_lstm_predictions(path: str) -> pd.DataFrame:
     input_path = Path(path)
     if not input_path.exists():
@@ -285,10 +322,18 @@ def load_lstm_predictions(path: str) -> pd.DataFrame:
         df["target_window_return"] = pd.to_numeric(df["target_window_return"], errors="coerce")
     else:
         df["target_window_return"] = np.nan
+    for diagnostic_col in ["worst_future_return", "event_return", "best_future_return"]:
+        if diagnostic_col in df.columns:
+            df[diagnostic_col] = pd.to_numeric(df[diagnostic_col], errors="coerce")
     if "cutoff_close" in df.columns:
         df["cutoff_close"] = pd.to_numeric(df["cutoff_close"], errors="coerce")
     else:
         df["cutoff_close"] = np.nan
+    for column in multi_quantile_columns(df):
+        df[column] = pd.to_numeric(df[column], errors="coerce")
+    for column in ["selected_threshold", "short_size_fraction", "short_notional", "short_signal"]:
+        if column in df.columns:
+            df[column] = pd.to_numeric(df[column], errors="coerce")
     df = df.dropna(
         subset=[
             "cutoff_timestamp",
@@ -391,6 +436,9 @@ def prediction_alert_mask(
     probability_threshold: Optional[float],
 ) -> pd.Series:
     if probability_threshold is None:
+        if "short_signal" in predictions.columns:
+            short_signal = pd.to_numeric(predictions["short_signal"], errors="coerce").fillna(0)
+            return short_signal.astype(int) == 1
         return predictions["predicted_event"].astype(int) == 1
 
     return predictions["event_probability"].astype(float) >= float(probability_threshold)
@@ -466,6 +514,51 @@ def uncertainty_score(probability: float) -> float:
     return float(4.0 * p * (1.0 - p))
 
 
+def numeric_signal_value(signal: pd.Series, column: str) -> Optional[float]:
+    if column not in signal.index:
+        return None
+    value = pd.to_numeric(pd.Series([signal[column]]), errors="coerce").iloc[0]
+    if pd.isna(value) or not math.isfinite(float(value)):
+        return None
+    return float(value)
+
+
+def resolve_short_size(
+    signal: pd.Series,
+    trade_notional: float,
+    fallback_fraction: float,
+) -> tuple[float, float]:
+    fallback_size_fraction = max(0.0, float(fallback_fraction))
+    fallback_notional = max(0.0, float(trade_notional) * fallback_size_fraction)
+
+    dynamic_fraction = numeric_signal_value(signal, "short_size_fraction")
+    dynamic_notional = numeric_signal_value(signal, "short_notional")
+
+    if dynamic_notional is not None:
+        short_notional = max(0.0, dynamic_notional)
+        if trade_notional > 0.0:
+            return short_notional / float(trade_notional), short_notional
+        if dynamic_fraction is not None:
+            return max(0.0, dynamic_fraction), short_notional
+        return fallback_size_fraction, short_notional
+
+    if dynamic_fraction is not None:
+        fraction = max(0.0, dynamic_fraction)
+        return fraction, max(0.0, float(trade_notional) * fraction)
+
+    return fallback_size_fraction, fallback_notional
+
+
+def position_passthrough_columns(predictions: pd.DataFrame) -> List[str]:
+    return multi_quantile_columns(predictions)
+
+
+def position_output_columns(predictions: pd.DataFrame) -> List[str]:
+    return POSITION_COLUMNS + [
+        column for column in position_passthrough_columns(predictions) if column not in POSITION_COLUMNS
+    ]
+
+
 def evaluate_trade_hedge(
     trade: pd.Series,
     predictions: pd.DataFrame,
@@ -534,13 +627,18 @@ def evaluate_trade_hedge(
     gap_event = bool(trade["gap_event"])
     realized_payoff = float(trade["realized_gap_payoff"])
     notional = float(trade["notional_usdt"])
-    short_notional = notional * float(short_notional_fraction)
+    passthrough_columns = position_passthrough_columns(predictions)
 
     position_rows: List[Dict[str, Any]] = []
     for position_number, (_, signal) in enumerate(short_signals.iterrows(), start=1):
         entry_time = pd.Timestamp(signal["hedge_entry_timestamp"])
         exit_time = pd.Timestamp(signal["hedge_exit_timestamp"])
         hedge_return = float(signal["hedge_return"])
+        size_fraction, short_notional = resolve_short_size(
+            signal=signal,
+            trade_notional=notional,
+            fallback_fraction=short_notional_fraction,
+        )
         raw_label_target_return = (
             signal["target_window_return"]
             if "target_window_return" in signal.index
@@ -560,32 +658,34 @@ def evaluate_trade_hedge(
             and entry_time < pd.Timestamp(event_date) <= exit_time
         )
 
-        position_rows.append(
-            {
-                "lstm_fold": (
-                    int(signal["fold"])
-                    if "fold" in signal.index and pd.notna(signal["fold"])
-                    else None
-                ),
-                "trade_number": int(trade["trade_number"]),
-                "position_number": position_number,
-                "entry_time": entry_time,
-                "exit_time": exit_time,
-                "event_date": event_date,
-                "covers_gap_event": bool(covers_event),
-                "event_probability": float(signal["event_probability"]),
-                "predicted_event": int(signal["predicted_event"]),
-                "entry_close": float(signal["hedge_entry_close"]),
-                "exit_close": float(signal["hedge_exit_close"]),
-                "hedge_holding_days": float(signal["hedge_holding_days"]),
-                "hedge_return": hedge_return,
-                "label_target_window_return": label_target_return,
-                "short_notional": short_notional,
-                "short_gross_pnl": gross_pnl,
-                "short_cost": cost,
-                "short_net_pnl": net_pnl,
-            }
-        )
+        row = {
+            "lstm_fold": (
+                int(signal["fold"])
+                if "fold" in signal.index and pd.notna(signal["fold"])
+                else None
+            ),
+            "trade_number": int(trade["trade_number"]),
+            "position_number": position_number,
+            "entry_time": entry_time,
+            "exit_time": exit_time,
+            "event_date": event_date,
+            "covers_gap_event": bool(covers_event),
+            "event_probability": float(signal["event_probability"]),
+            "predicted_event": int(signal["predicted_event"]),
+            "entry_close": float(signal["hedge_entry_close"]),
+            "exit_close": float(signal["hedge_exit_close"]),
+            "hedge_holding_days": float(signal["hedge_holding_days"]),
+            "hedge_return": hedge_return,
+            "label_target_window_return": label_target_return,
+            "short_size_fraction": size_fraction,
+            "short_notional": short_notional,
+            "short_gross_pnl": gross_pnl,
+            "short_cost": cost,
+            "short_net_pnl": net_pnl,
+        }
+        for column in passthrough_columns:
+            row[column] = signal[column] if column in signal.index else np.nan
+        position_rows.append(row)
 
     event_hedged_by_short = any(row["covers_gap_event"] for row in position_rows)
     missed_event = bool(gap_event and not event_hedged_by_short)
@@ -682,7 +782,15 @@ def build_hedge_backtest(
         rows.append(row)
 
     hedge_trades = pd.DataFrame(rows)
-    hedge_positions = pd.DataFrame(position_rows, columns=POSITION_COLUMNS)
+    output_position_columns = position_output_columns(predictions)
+    hedge_positions = pd.DataFrame(position_rows)
+    if hedge_positions.empty:
+        hedge_positions = pd.DataFrame(columns=output_position_columns)
+    else:
+        for column in output_position_columns:
+            if column not in hedge_positions.columns:
+                hedge_positions[column] = np.nan
+        hedge_positions = hedge_positions.loc[:, output_position_columns]
     prediction_fold_summary = build_prediction_fold_summary(predictions)
     summary = build_summary(hedge_trades)
     fold_short_pnl = build_fold_short_pnl_summary(hedge_positions, prediction_fold_summary)
@@ -692,6 +800,7 @@ def build_hedge_backtest(
     return {
         "trades": hedge_trades,
         "positions": hedge_positions,
+        "predictions": predictions,
         "summary": summary,
         "fold_short_pnl": fold_short_pnl,
         "fold_trader_pnl": fold_trader_pnl,
@@ -702,6 +811,10 @@ def safe_ratio(numerator: float, denominator: float) -> Optional[float]:
     if denominator == 0:
         return None
     return float(numerator / denominator)
+
+
+def format_log_amount(value: float) -> str:
+    return f"{float(value):,.2f}".replace(",", "'")
 
 
 def require_close_enough(label: str, left: float, right: float, tolerance: float = 1e-6) -> None:
@@ -1007,6 +1120,7 @@ def write_outputs(results: Dict[str, Any], out_dir: str) -> Dict[str, Path]:
 
     trades_path = output_dir / "gap_lstm_hedge_trades.csv"
     positions_path = output_dir / "gap_lstm_short_positions.csv"
+    predictions_path = output_dir / "gap_lstm_hedge_predictions.csv"
     fold_short_pnl_path = output_dir / "gap_lstm_short_pnl_by_fold.csv"
     fold_trader_pnl_path = output_dir / "gap_lstm_trader_pnl_by_fold.csv"
     summary_path = output_dir / "gap_lstm_hedge_summary.csv"
@@ -1014,6 +1128,7 @@ def write_outputs(results: Dict[str, Any], out_dir: str) -> Dict[str, Path]:
 
     results["trades"].to_csv(trades_path, index=False)
     results["positions"].to_csv(positions_path, index=False)
+    results["predictions"].to_csv(predictions_path, index=False)
     results["fold_short_pnl"].to_csv(fold_short_pnl_path, index=False)
     results["fold_trader_pnl"].to_csv(fold_trader_pnl_path, index=False)
     results["summary"].to_csv(summary_path, index=False)
@@ -1031,6 +1146,7 @@ def write_outputs(results: Dict[str, Any], out_dir: str) -> Dict[str, Path]:
     return {
         "trades": trades_path,
         "positions": positions_path,
+        "predictions": predictions_path,
         "fold_short_pnl": fold_short_pnl_path,
         "fold_trader_pnl": fold_trader_pnl_path,
         "summary": summary_path,
@@ -1047,11 +1163,19 @@ def print_summary(
 ) -> None:
     print("LSTM hedge backtest completed:", flush=True)
     config = DEFAULT_LSTM_SIGNAL_CONFIG
+    metric_bits = []
+    for name in ["f1", "precision", "recall"]:
+        value = config.get(name)
+        if value is not None:
+            metric_bits.append(f"{name.upper()}={float(value):.4f}")
+    metric_text = ", ".join(metric_bits)
+    if metric_text:
+        metric_text = f"{metric_text}, "
     print(
         "  LSTM signal config: "
         f"{config['source']} "
-        f"(F1={config['f1']:.4f}, precision={config['precision']:.4f}, "
-        f"recall={config['recall']:.4f}, threshold_mode={config['threshold_mode']})",
+        f"({metric_text}threshold_mode={config['threshold_mode']}, "
+        f"loss={config['loss_type']})",
         flush=True,
     )
     if metadata:
@@ -1063,10 +1187,10 @@ def print_summary(
         short_precision = row["short_precision"]
         print(
             f"  {row['method']}: "
-            f"pnl_no_hedge={row['seller_pnl_no_hedge']:.2f}, "
-            f"pnl_hedged={row['seller_pnl_hedged']:.2f}, "
-            f"pnl_adjusted_hedged={row['seller_pnl_adjusted_hedged']:.2f}, "
-            f"short_net_pnl={row['total_short_net_pnl']:.2f}, "
+            f"pnl_no_hedge={format_log_amount(row['seller_pnl_no_hedge'])}, "
+            f"pnl_hedged={format_log_amount(row['seller_pnl_hedged'])}, "
+            f"pnl_adjusted_hedged={format_log_amount(row['seller_pnl_adjusted_hedged'])}, "
+            f"short_net_pnl={format_log_amount(row['total_short_net_pnl'])}, "
             f"event_recall={event_recall if event_recall is not None else 'n/a'}, "
             f"short_precision={short_precision if short_precision is not None else 'n/a'}",
             flush=True,
@@ -1091,7 +1215,7 @@ def print_summary(
             "crr_seller_pnl_hedged",
             "empirical_seller_pnl_hedged",
         ]:
-            printable[col] = printable[col].map(lambda value: f"{float(value):.2f}")
+            printable[col] = printable[col].map(format_log_amount)
         print(printable.to_string(index=False), flush=True)
 
     if fold_short_pnl.empty:
@@ -1101,9 +1225,9 @@ def print_summary(
         total_cost = float(fold_short_pnl["total_short_cost"].sum())
         total_net = float(fold_short_pnl["total_short_net_pnl"].sum())
         print("\nLSTM-triggered short hedge PnL:", flush=True)
-        print(f"  Gross PnL: {total_gross:.2f}", flush=True)
-        print(f"  Costs:     {total_cost:.2f}", flush=True)
-        print(f"  Net PnL:   {total_net:.2f}", flush=True)
+        print(f"  Gross PnL: {format_log_amount(total_gross)}", flush=True)
+        print(f"  Costs:     {format_log_amount(total_cost)}", flush=True)
+        print(f"  Net PnL:   {format_log_amount(total_net)}", flush=True)
         print("\nLSTM-triggered short hedge PnL by fold:", flush=True)
         display_cols = [
             "lstm_fold",
@@ -1116,11 +1240,12 @@ def print_summary(
         ]
         printable = fold_short_pnl.loc[:, display_cols].copy()
         for col in ["total_short_gross_pnl", "total_short_cost", "total_short_net_pnl"]:
-            printable[col] = printable[col].map(lambda value: f"{float(value):.2f}")
+            printable[col] = printable[col].map(format_log_amount)
         print(printable.to_string(index=False), flush=True)
 
     print(f"  Trades:  {paths['trades']}", flush=True)
     print(f"  Shorts:  {paths['positions']}", flush=True)
+    print(f"  Preds:   {paths['predictions']}", flush=True)
     print(f"  Short PnL by fold:  {paths['fold_short_pnl']}", flush=True)
     print(f"  Trader PnL by fold: {paths['fold_trader_pnl']}", flush=True)
     print(f"  Summary: {paths['summary']}", flush=True)
@@ -1187,7 +1312,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     lstm_group = parser.add_argument_group(
         "LSTM walk-forward training",
-        "Defaults are the selected HPO Trial 11 parameters and train a fresh walk-forward model set for this hedge analysis.",
+        "Defaults train a fresh MultiQuantile walk-forward model set for this hedge analysis.",
     )
     lstm_group.add_argument("--lstm-data", default=gel.DEFAULT_DB)
     lstm_group.add_argument("--lstm-data-source", choices=["auto", "csv", "sqlite"], default="auto")
@@ -1241,7 +1366,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     lstm_group.add_argument(
         "--lstm-threshold-mode",
-        choices=["fixed", "best-f1", "best-f2", "target-recall", "top-rate"],
+        choices=["fixed", "best-f1", "best-f2", "target-recall", "top-rate", "best-short-pnl"],
         default=str(DEFAULT_LSTM_SIGNAL_CONFIG["threshold_mode"]),
     )
     lstm_group.add_argument("--lstm-threshold-grid", default=None)
@@ -1250,10 +1375,54 @@ def build_arg_parser() -> argparse.ArgumentParser:
     lstm_group.add_argument("--lstm-max-alert-rate", type=float, default=float(DEFAULT_LSTM_SIGNAL_CONFIG["max_alert_rate"]))
     lstm_group.add_argument(
         "--lstm-loss-type",
-        choices=["weighted-bce", "focal"],
+        choices=["weighted-bce", "focal", "multi-quantile"],
         default=str(DEFAULT_LSTM_SIGNAL_CONFIG["loss_type"]),
     )
     lstm_group.add_argument("--lstm-focal-gamma", type=float, default=float(DEFAULT_LSTM_SIGNAL_CONFIG["focal_gamma"]))
+    lstm_group.add_argument(
+        "--lstm-quantiles",
+        default=",".join(f"{value:g}" for value in gel.DEFAULT_QUANTILES),
+        help="Comma-separated return quantiles passed to gap_event_lstm.py for multi-quantile loss.",
+    )
+    lstm_group.add_argument("--lstm-short-notional", type=float, default=gel.DEFAULT_SHORT_NOTIONAL)
+    lstm_group.add_argument(
+        "--lstm-short-cost-bps",
+        type=float,
+        default=None,
+        help="Short cost used inside gap_event_lstm threshold selection. Default: --short-cost-bps.",
+    )
+    lstm_group.add_argument(
+        "--lstm-short-cooldown-hours",
+        type=float,
+        default=None,
+        help="Short cooldown used inside gap_event_lstm threshold selection. Default: --cooldown-hours.",
+    )
+    lstm_group.add_argument(
+        "--lstm-short-size-mode",
+        choices=["lopez-de-prado", "linear", "convex", "sqrt"],
+        default=str(DEFAULT_LSTM_SIGNAL_CONFIG["short_size_mode"]),
+    )
+    lstm_group.add_argument(
+        "--lstm-short-min-fraction",
+        type=float,
+        default=float(DEFAULT_LSTM_SIGNAL_CONFIG["short_min_fraction"]),
+    )
+    lstm_group.add_argument(
+        "--lstm-short-max-fraction",
+        type=float,
+        default=float(DEFAULT_LSTM_SIGNAL_CONFIG["short_max_fraction"]),
+    )
+    lstm_group.add_argument(
+        "--lstm-short-size-power",
+        type=float,
+        default=float(DEFAULT_LSTM_SIGNAL_CONFIG["short_size_power"]),
+    )
+    lstm_group.add_argument(
+        "--lstm-short-threshold-min-trades",
+        type=float,
+        default=gel.DEFAULT_SHORT_THRESHOLD_MIN_TRADES,
+    )
+    lstm_group.add_argument("--lstm-short-threshold-min-recall", type=float, default=None)
     lstm_group.add_argument("--lstm-seed", type=int, default=42)
     lstm_group.add_argument("--lstm-device", choices=["auto", "cpu", "cuda", "mps"], default="auto")
     lstm_group.add_argument("--lstm-verbose-epochs", action="store_true")
@@ -1269,6 +1438,18 @@ def hedge_backtest_command(args: argparse.Namespace) -> None:
         raise ValueError("--cooldown-hours must be non-negative.")
     if args.probability_threshold is not None and not 0.0 <= args.probability_threshold <= 1.0:
         raise ValueError("--probability-threshold must be in [0, 1].")
+    if args.lstm_short_notional < 0:
+        raise ValueError("--lstm-short-notional must be non-negative.")
+    if args.lstm_short_cost_bps is not None and args.lstm_short_cost_bps < 0:
+        raise ValueError("--lstm-short-cost-bps must be non-negative.")
+    if args.lstm_short_cooldown_hours is not None and args.lstm_short_cooldown_hours < 0:
+        raise ValueError("--lstm-short-cooldown-hours must be non-negative.")
+    if args.lstm_short_min_fraction < 0 or args.lstm_short_max_fraction < 0:
+        raise ValueError("--lstm-short-*-fraction must be non-negative.")
+    if args.lstm_short_max_fraction < args.lstm_short_min_fraction:
+        raise ValueError("--lstm-short-max-fraction must be >= --lstm-short-min-fraction.")
+    if args.lstm_short_size_power <= 0:
+        raise ValueError("--lstm-short-size-power must be positive.")
 
     trades = load_pricing_trades(args.trades)
     predictions_path, metadata = resolve_predictions_for_hedge(args)
@@ -1368,18 +1549,28 @@ class GapLstmHedgeBacktestTests(unittest.TestCase):
         self.assertAlmostEqual(summary.loc[0, "total_short_net_pnl"], 1000.0)
         self.assertAlmostEqual(summary.loc[0, "analytic_seller_pnl_hedged"], 550.0)
 
-    def test_default_lstm_walk_forward_args_use_trial_44_config(self) -> None:
+    def test_format_log_amount_uses_apostrophe_thousands_separator(self) -> None:
+        self.assertEqual(format_log_amount(-19897.49), "-19'897.49")
+        self.assertEqual(format_log_amount(1234567.8), "1'234'567.80")
+
+    def test_default_lstm_walk_forward_args_use_multi_quantile_config(self) -> None:
         args = build_arg_parser().parse_args([])
         lstm_args = build_lstm_walk_forward_args(args)
 
         self.assertFalse(args.use_existing_predictions)
         self.assertEqual(lstm_args.out_dir, str(Path(DEFAULT_OUTPUT_DIR) / "lstm_walk_forward"))
+        self.assertAlmostEqual(args.lstm_event_threshold, 0.045)
+        self.assertAlmostEqual(lstm_args.event_threshold, gel.DEFAULT_EVENT_THRESHOLD)
         self.assertEqual(lstm_args.sequence_hours, 30)
         self.assertEqual(lstm_args.hidden_dim, 64)
         self.assertEqual(lstm_args.num_layers, 1)
         self.assertEqual(lstm_args.batch_size, 1024)
-        self.assertEqual(lstm_args.threshold_mode, "best-f1")
-        self.assertEqual(lstm_args.loss_type, "focal")
+        self.assertEqual(lstm_args.threshold_mode, "best-short-pnl")
+        self.assertEqual(lstm_args.loss_type, "multi-quantile")
+        self.assertEqual(gel.parse_quantile_levels(lstm_args.quantiles), gel.DEFAULT_QUANTILES)
+        self.assertEqual(lstm_args.short_size_mode, "lopez-de-prado")
+        self.assertAlmostEqual(lstm_args.short_min_fraction, 0.0)
+        self.assertAlmostEqual(lstm_args.short_max_fraction, 0.5)
 
     def test_prediction_without_signal_uses_default_decision_threshold(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -1396,6 +1587,79 @@ class GapLstmHedgeBacktestTests(unittest.TestCase):
             loaded = load_lstm_predictions(str(path))
 
         self.assertEqual(loaded["predicted_event"].tolist(), [0, 1])
+
+    def test_multi_quantile_prediction_columns_are_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "predictions.csv"
+            pd.DataFrame(
+                {
+                    "cutoff_timestamp": ["2024-01-01 00:00Z"],
+                    "forecast_end_timestamp": ["2024-01-02 00:00Z"],
+                    "event_probability": [0.8],
+                    "predicted_event": [1],
+                    "predicted_q010": [-0.08],
+                    "predicted_q025": [-0.06],
+                    "predicted_q050": [-0.03],
+                    "target_window_return": [-0.10],
+                }
+            ).to_csv(path, index=False)
+
+            loaded = load_lstm_predictions(str(path))
+
+        self.assertIn("predicted_q010", loaded.columns)
+        self.assertIn("predicted_q025", loaded.columns)
+        self.assertAlmostEqual(float(loaded["predicted_q010"].iloc[0]), -0.08)
+
+    def test_multi_quantile_columns_survive_positions_and_prediction_outputs(self) -> None:
+        trades = pd.DataFrame(
+            {
+                "trade_number": [1],
+                "sale_date": pd.to_datetime(["2024-01-01 00:00Z"], utc=True),
+                "expiry_date": pd.to_datetime(["2024-01-08 00:00Z"], utc=True),
+                "event_date": [pd.NaT],
+                "gap_event": [False],
+                "notional_usdt": [1_000_000.0],
+                "realized_gap_payoff": [0.0],
+                "analytic_premium": [10_000.0],
+                "crr_premium": [9_000.0],
+                "empirical_premium": [8_000.0],
+            }
+        )
+        predictions = pd.DataFrame(
+            {
+                "fold": pd.Series([1], dtype="Int64"),
+                "test_window_start": ["2024-01-01 00:00:00+00:00"],
+                "test_window_end": ["2024-02-01 00:00:00+00:00"],
+                "cutoff_timestamp": pd.to_datetime(["2024-01-02 00:00Z"], utc=True),
+                "forecast_end_timestamp": pd.to_datetime(["2024-01-03 00:00Z"], utc=True),
+                "hedge_entry_timestamp": pd.to_datetime(["2024-01-02 00:00Z"], utc=True),
+                "hedge_exit_timestamp": pd.to_datetime(["2024-01-03 00:00Z"], utc=True),
+                "event_probability": [0.8],
+                "event": [0],
+                "predicted_event": [1],
+                "hedge_entry_close": [100.0],
+                "hedge_exit_close": [98.0],
+                "hedge_holding_days": [1.0],
+                "hedge_return": [-0.02],
+                "target_window_return": [-0.10],
+                "predicted_q010": [-0.08],
+                "predicted_q025": [-0.06],
+            }
+        )
+        args = argparse.Namespace(
+            probability_threshold=None,
+            short_cost_bps=0.0,
+            short_notional_fraction=1.0,
+            cooldown_hours=24.0,
+            lstm_risk_premium_bps=0.0,
+            model_uncertainty_premium_bps=0.0,
+        )
+
+        results = build_hedge_backtest(trades=trades, predictions=predictions, args=args)
+
+        self.assertIn("predicted_q010", results["positions"].columns)
+        self.assertIn("predicted_q010", results["predictions"].columns)
+        self.assertAlmostEqual(float(results["positions"]["predicted_q010"].iloc[0]), -0.08)
 
     def test_attach_one_day_hedge_returns_uses_exit_close(self) -> None:
         predictions = pd.DataFrame(
@@ -1418,6 +1682,48 @@ class GapLstmHedgeBacktestTests(unittest.TestCase):
         self.assertEqual(enriched["hedge_exit_timestamp"].iloc[0], pd.Timestamp("2024-01-02", tz="UTC"))
         self.assertAlmostEqual(float(enriched["hedge_entry_close"].iloc[0]), 100.0)
         self.assertAlmostEqual(float(enriched["hedge_return"].iloc[0]), 0.02)
+
+    def test_exit_must_be_exactly_one_calendar_day_after_entry(self) -> None:
+        trade = pd.Series(
+            {
+                "trade_number": 1,
+                "sale_date": pd.Timestamp("2024-01-01", tz="UTC"),
+                "expiry_date": pd.Timestamp("2024-01-08", tz="UTC"),
+                "event_date": pd.NaT,
+                "gap_event": False,
+                "notional_usdt": 1_000_000.0,
+                "realized_gap_payoff": 0.0,
+            }
+        )
+        predictions = pd.DataFrame(
+            {
+                "cutoff_timestamp": pd.to_datetime(["2024-01-02 00:00Z"], utc=True),
+                "forecast_end_timestamp": pd.to_datetime(["2024-01-03 00:00Z"], utc=True),
+                "hedge_entry_timestamp": pd.to_datetime(["2024-01-02 00:00Z"], utc=True),
+                "hedge_exit_timestamp": pd.to_datetime(["2024-01-03 04:00Z"], utc=True),
+                "event_probability": [0.9],
+                "predicted_event": [1],
+                "hedge_entry_close": [100.0],
+                "hedge_exit_close": [90.0],
+                "hedge_holding_days": [1.0],
+                "hedge_return": [-0.10],
+                "target_window_return": [-0.10],
+            }
+        )
+
+        result, positions = evaluate_trade_hedge(
+            trade=trade,
+            predictions=predictions,
+            probability_threshold=None,
+            short_cost_bps=10.0,
+            short_notional_fraction=1.0,
+            cooldown_hours=24.0,
+            lstm_risk_premium_bps=0.0,
+            model_uncertainty_premium_bps=0.0,
+        )
+
+        self.assertFalse(result["short_triggered"])
+        self.assertEqual(len(positions), 0)
 
     def test_compact_alert_times(self) -> None:
         times = pd.to_datetime(
@@ -1514,6 +1820,51 @@ class GapLstmHedgeBacktestTests(unittest.TestCase):
         self.assertEqual(len(positions), 1)
         self.assertAlmostEqual(result["total_short_gross_pnl"], -20_000.0)
         self.assertAlmostEqual(result["total_short_net_pnl"], -21_000.0)
+
+    def test_dynamic_short_size_fraction_halves_full_notional_pnl(self) -> None:
+        trade = pd.Series(
+            {
+                "trade_number": 1,
+                "sale_date": pd.Timestamp("2024-01-01", tz="UTC"),
+                "expiry_date": pd.Timestamp("2024-01-08", tz="UTC"),
+                "event_date": pd.NaT,
+                "gap_event": False,
+                "notional_usdt": 1_000_000.0,
+                "realized_gap_payoff": 0.0,
+            }
+        )
+        predictions = pd.DataFrame(
+            {
+                "cutoff_timestamp": pd.to_datetime(["2024-01-03 00:00Z"], utc=True),
+                "forecast_end_timestamp": pd.to_datetime(["2024-01-04 00:00Z"], utc=True),
+                "hedge_entry_timestamp": pd.to_datetime(["2024-01-03 00:00Z"], utc=True),
+                "hedge_exit_timestamp": pd.to_datetime(["2024-01-04 00:00Z"], utc=True),
+                "event_probability": [0.8],
+                "predicted_event": [1],
+                "hedge_entry_close": [100.0],
+                "hedge_exit_close": [102.0],
+                "hedge_holding_days": [1.0],
+                "hedge_return": [0.02],
+                "target_window_return": [-0.10],
+                "short_size_fraction": [0.5],
+            }
+        )
+
+        result, positions = evaluate_trade_hedge(
+            trade=trade,
+            predictions=predictions,
+            probability_threshold=None,
+            short_cost_bps=0.0,
+            short_notional_fraction=1.0,
+            cooldown_hours=24.0,
+            lstm_risk_premium_bps=0.0,
+            model_uncertainty_premium_bps=0.0,
+        )
+
+        self.assertEqual(len(positions), 1)
+        self.assertAlmostEqual(positions[0]["short_size_fraction"], 0.5)
+        self.assertAlmostEqual(positions[0]["short_notional"], 500_000.0)
+        self.assertAlmostEqual(result["total_short_net_pnl"], -10_000.0)
 
     def test_signal_after_option_expiry_is_discarded(self) -> None:
         trade = pd.Series(
