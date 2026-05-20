@@ -1,0 +1,88 @@
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+!.env.template
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Build and packaging outputs
+build/
+dist/
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+
+# Jupyter / IPython
+.ipynb_checkpoints/
+.ipython/
+
+# Local market data, databases, and generated datasets
+*.sqlite
+*.sqlite3
+*.db
+*.db-shm
+*.db-wal
+*.parquet
+*.feather
+*.h5
+*.hdf5
+data/
+datasets/
+downloads/
+!data/.gitkeep
+!data/README.md
+!datasets/.gitkeep
+!datasets/README.md
+
+# Model, backtest, and analysis artifacts
+artifacts/
+models/
+checkpoints/
+outputs/
+results/
+reports/generated/
+runs/
+mlruns/
+
+# Logs and temporary files
+logs/
+*.log
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Local agent instructions
+AGENTS.md
+
+# Dependency manager caches / lock noise from local tools
+.python-version
+.pdm-python
+.uv-cache/
+PROJECT_GOAL.md
