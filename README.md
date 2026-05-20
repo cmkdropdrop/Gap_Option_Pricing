@@ -1,111 +1,132 @@
 # Gap Option Pricing
 
-Dieses Repository vergleicht Bewertungsansaetze fuer Gap-Optionen. Der
-fachliche Rahmen steht in [PROJECT_GOAL.md](PROJECT_GOAL.md); die
-Implementierung in [`gap_option_pricer.py`](gap_option_pricer.py) enthaelt:
+This repository compares valuation approaches for gap options. The domain
+scope is defined in [PROJECT_GOAL.md](PROJECT_GOAL.md); the implementation in
+[`gap_option_pricer.py`](gap_option_pricer.py) contains:
 
-1. analytische Reiner-Rubinstein-/Black-Scholes-Merton-Gap-Formel mit
-   historisch geschaetzter Volatilitaet,
-2. Cox-Ross-Rubinstein-Binomialbaum mit derselben historisch geschaetzten
-   Volatilitaet,
-3. einen empirischen historischen Gap-Payoff-Estimator als dritte
-   Pricing-Methode.
+1. an analytical Reiner-Rubinstein / Black-Scholes-Merton gap formula using
+   historically estimated volatility,
+2. a Cox-Ross-Rubinstein binomial tree using the same historically estimated
+   volatility,
+3. an empirical historical gap payoff estimator as the third pricing method.
 
-## Datenbasis
+The practical goal of the repository is to show how an LSTM can be used to
+hedge gap-option exposure. The LSTM is not meant to be just another standalone
+pricing formula; it is a short-horizon event-risk model that estimates whether a
+gap is likely enough to justify hedging or repricing the position. The premium a
+trader should require should therefore reflect model uncertainty, not only the
+expected payoff. In that sense, the LSTM-based approach is intended as a
+practical compromise between the more parametric analytical / CRR prices and
+the more history-driven empirical method shown here.
 
-Die primaere lokale Datenbank ist `BTCUSDT_4h_ohlcv.sqlite`. Sie enthaelt
-Binance-Spot-4h-OHLCV-Kerzen fuer BTCUSDT. Der Pricer aggregiert diese
-4h-Kerzen zu UTC-Tages-Schlusskursen und nutzt Tage mit mindestens sechs
-4h-Kerzen.
+## LSTM Event Model
 
-Im aktuellen lokalen Stand enthaelt die Datenbank 19,174 BTCUSDT-4h-Kerzen von
-2017-08-17 04:00 UTC bis 2026-05-20 08:00 UTC. Daraus ergeben sich bei
-`--min-hours-per-day 6` genau 3,188 gueltige Tages-Schlusskurse von 2017-08-18
-bis 2026-05-19. Die Historie ist damit deutlich laenger als das fruehere
-Ein-Jahres-Beispiel. Die 50/50-Backtest-Teilung bedeutet mehrere Jahre Training
-und mehrere Jahre Out-of-sample-Backtest.
+The LSTM component is intentionally kept lightweight at this stage. It is meant
+to establish a transparent and reproducible event-risk baseline before adding
+more complex architectures, richer market data, or highly specialized feature
+engineering.
 
-Elf Kalendertage haben weniger als sechs 4h-Kerzen und werden deshalb nicht als
-Tages-Close verwendet; neun davon liegen zwischen erstem und letztem gueltigen
-Tages-Close. Der letzte Rohdaten-Zeitstempel liegt in 2026, die Analyse nutzt
-also nicht die alte oder unvollstaendige 2019-Datenbasis.
+The feature set is deliberately relatively neutral. It is derived from local
+OHLCV history, return dynamics, rolling volatility, ranges, drawdowns, volume,
+and simple calendar structure rather than from option-market inputs or
+handcrafted signals tailored to a specific backtest period. This keeps the model
+focused on the core question: whether the next short horizon is likely to
+contain a gap event that should affect hedging and required premium.
 
-## Mathematischer Ansatz
+## Data Basis
 
-Die Gap-Option bezieht sich im Basissetup auf einzelne
-Close-to-Close-2-Tagesrenditen. Sei \(S_t\) der aus den 4h-Kerzen aggregierte
-Tages-Schlusskurs. Fuer das Gap-Fenster \(G=2\) ist die beobachtete
-arithmetische Rendite
+The primary local database is `BTCUSDT_4h_ohlcv.sqlite`. It contains
+Binance spot 4h OHLCV candles for BTCUSDT. The pricer aggregates these 4h
+candles into UTC daily closing prices and uses days with at least six 4h
+candles.
+
+In the current local state, the database contains 19,174 BTCUSDT 4h candles
+from 2017-08-17 04:00 UTC to 2026-05-20 08:00 UTC. With
+`--min-hours-per-day 6`, this results in exactly 3,188 valid daily closing
+prices from 2017-08-18 to 2026-05-19. The history is therefore substantially
+longer than the earlier one-year example. The 50/50 backtest split means
+several years of training and several years of out-of-sample backtesting.
+
+Eleven calendar days have fewer than six 4h candles and are therefore not used
+as daily closes; nine of them lie between the first and last valid daily close.
+The last raw-data timestamp is in 2026, so the analysis does not use the old or
+incomplete 2019 data basis.
+
+## Mathematical Approach
+
+In the base setup, the gap option refers to individual close-to-close 2-day
+returns. Let \(S_t\) be the daily closing price aggregated from the 4h candles.
+For the gap window \(G=2\), the observed arithmetic return is
 
 ```math
 R_t^{(G)} = \frac{S_t}{S_{t-G}} - 1.
 ```
 
-Das Basisszenario nutzt eine feste Schwelle
+The base scenario uses a fixed threshold
 
 ```math
 \theta = -10\%.
 ```
 
-Die folgende Grafik zeigt die BTCUSDT-1-Tagesrenditen aus der lokalen
-4h-SQLite-Datenbank als Kontext fuer die Marktbewegungen.
+The following chart shows the BTCUSDT 1-day returns from the local 4h SQLite
+database as context for the market moves.
 
-![BTCUSDT 1-Tagesrenditen](docs/daily_returns.png)
+![BTCUSDT 1-day returns](docs/daily_returns.png)
 
-Die Gap-Fenster-Renditen entsprechen im Basissetup 2-Tagesrenditen. Rot
-markiert sind Fenster, die die feste Schwelle unterschreiten oder erreichen.
+In the base setup, the gap-window returns correspond to 2-day returns. Windows
+that fall below or equal the fixed threshold are marked in red.
 
-![BTCUSDT 2-Tages-Gap-Fenster-Renditen](docs/gap_window_returns.png)
+![BTCUSDT 2-day gap-window returns](docs/gap_window_returns.png)
 
-Zum Verkaufszeitpunkt \(i\) ist nur die Historie bis einschliesslich \(S_i\)
-bekannt. Die Schwelle ist im Basisszenario fix; optional kann weiterhin ein
-historisches Verlustquantil ueber bekannte \(G\)-Tagesrenditen verwendet werden:
+At sale time \(i\), only the history up to and including \(S_i\) is known. The
+threshold is fixed in the base scenario; optionally, a historical loss quantile
+over known \(G\)-day returns can still be used:
 
 ```math
 \mathcal{C}_i^{(G)} = \{R_t^{(G)}: G \le t \le i\}.
 ```
 
-Es werden keine zukuenftigen Renditen fuer Schwelle, Volatilitaetsschaetzung
-oder empirische Kalibrierung verwendet.
+No future returns are used for the threshold, volatility estimate, or empirical
+calibration.
 
-Eine verkaufte Option hat eine Laufzeit von \(M\) Tagen, im Basissetup \(M=7\).
-Innerhalb dieser Woche betrachtet der Code die zukuenftigen 2-Tagesfenster
+A sold option has a maturity of \(M\) days, with \(M=7\) in the base setup.
+Within this week, the code evaluates the future 2-day windows
 
 ```math
 R_{i,j}^{(G)} = \frac{S_{i+j}}{S_{i+j-G}} - 1,
 \qquad j=G,\ldots,M.
 ```
 
-Das erste Gap-Event nach Verkauf ist
+The first gap event after the sale is
 
 ```math
 \tau_i = \min\{j \in \{G,\ldots,M\}: R_{i,j}^{(G)} \le \theta\}.
 ```
 
-Existiert kein solches \(j\), tritt kein Gap-Event ein. Der realisierte Payoff
-der verkauften Wochenoption ist
+If no such \(j\) exists, no gap event occurs. The realized payoff of the sold
+weekly option is
 
 ```math
 H_i =
 \begin{cases}
-S_{i+\tau_i-G} - S_{i+\tau_i}, & \text{falls ein } \tau_i \text{ existiert},\\
-0, & \text{sonst}.
+S_{i+\tau_i-G} - S_{i+\tau_i}, & \text{if a } \tau_i \text{ exists},\\
+0, & \text{otherwise}.
 \end{cases}
 ```
 
-Der Payoff haengt damit nicht von der Wochenendrendite \(S_{i+M}/S_i-1\) ab.
-Entscheidend ist, ob eine einzelne 2-Tages-Fensterrendite innerhalb der aktiven
-Woche unter oder auf `-10%` faellt. Bei `M=7` und `G=2` gibt es sechs moegliche
-Trigger-Fenster.
+The payoff therefore does not depend on the end-of-week return
+\(S_{i+M}/S_i-1\). What matters is whether a single 2-day window return within
+the active week falls below or equals `-10%`. With `M=7` and `G=2`, there are
+six possible trigger windows.
 
-## Pricing-Methoden
+## Pricing Methods
 
-Die drei Methoden verwenden dieselbe fachliche Event- und Payoff-Definition.
+All three methods use the same event and payoff definition.
 
-1. Die analytische Methode bewertet zuerst einen 2-Tages-Gap-Put mit
-   \(K_{\text{payoff}}=S_i\), \(K_{\text{trigger}}=S_i(1+\theta)\) und
-   \(\Delta t=G/365\). Die Wochenpraemie wird ueber die moeglichen ersten
-   Fenstertrigger aggregiert:
+1. The analytical method first prices a 2-day gap put with
+   \(K_{\text{payoff}}=S_i\), \(K_{\text{trigger}}=S_i(1+\theta)\), and
+   \(\Delta t=G/365\). The weekly premium is aggregated over the possible first
+   window triggers:
 
 ```math
 C_i^{\text{ana}}
@@ -113,7 +134,7 @@ C_i^{\text{ana}}
 \sum_{m=0}^{M-G} b_i^m.
 ```
 
-Dabei ist
+where
 
 ```math
 b_i
@@ -124,14 +145,14 @@ b_i
 \right].
 ```
 
-2. Der CRR-Binomialbaum verwendet dieselbe 2-Tages-Payoff-Struktur und dieselbe
-   First-Trigger-Aggregation. Der 2-Tagespreis und der Faktor \(b_i\) werden auf
-   dem rekombinierenden CRR-Baum approximiert.
+2. The CRR binomial tree uses the same 2-day payoff structure and the same
+   first-trigger aggregation. The 2-day price and the factor \(b_i\) are
+   approximated on the recombining CRR tree.
 
-3. Der empirische Ansatz schaetzt den erwarteten Payoff direkt aus historischen
-   Fenstern, die zum Zeitpunkt \(i\) bekannt sind. Fuer historische Startpunkte
-   \(h\) mit \(h+M \le i\) wird derselbe First-Trigger-Payoff \(H_h(\theta,G)\)
-   berechnet und durch den damaligen Startpreis skaliert:
+3. The empirical approach estimates the expected payoff directly from
+   historical windows known at time \(i\). For historical start points \(h\)
+   with \(h+M \le i\), the same first-trigger payoff \(H_h(\theta,G)\) is
+   calculated and scaled by the historical start price:
 
 ```math
 \widehat{C}_{i}^{\text{emp}}
@@ -142,14 +163,13 @@ b_i
 \qquad T=\frac{M}{365}.
 ```
 
-Der empirische Preis ist dadurch skalierungsneutral und verwendet keine
-Verteilungsannahme.
+This makes the empirical price scale-neutral and avoids distributional
+assumptions.
 
-## Historische Volatilitaet
+## Historical Volatility
 
-Die modellbasierten Preise verwenden keine Optionsmarktdaten und keine
-implizite Volatilitaet. Stattdessen wird \(\sigma\) aus historischen
-Tages-Schlusskursen geschaetzt:
+The model-based prices use no options market data and no implied volatility.
+Instead, \(\sigma\) is estimated from historical daily closing prices:
 
 ```math
 r_t = \ln\left(\frac{S_t}{S_{t-1}}\right),
@@ -158,15 +178,15 @@ r_t = \ln\left(\frac{S_t}{S_{t-1}}\right),
 = \operatorname{sd}(r_t)\sqrt{A},
 ```
 
-wobei \(A\) der Annualisierungsfaktor ist, im Default `365`. Fuer einen
-rollierenden Backtest duerfen in dieses Fenster nur Daten eingehen, die zum
-jeweiligen Bewertungszeitpunkt bereits verfuegbar gewesen waeren.
+where \(A\) is the annualization factor, `365` by default. In a rolling
+backtest, this window may contain only data that would already have been
+available at the respective valuation time.
 
-## Nutzung
+## Usage
 
-Ohne `--prices` nutzt das Skript die lokale SQLite-Datenbank
-`BTCUSDT_4h_ohlcv.sqlite`, aggregiert die 4h-Kerzen zu Tages-Schlusskursen und
-berechnet alle drei Pricing-Methoden. Die Projekt-Defaults sind:
+Without `--prices`, the script uses the local SQLite database
+`BTCUSDT_4h_ohlcv.sqlite`, aggregates the 4h candles into daily closing prices,
+and calculates all three pricing methods. The project defaults are:
 
 - `--db BTCUSDT_4h_ohlcv.sqlite`
 - `--interval 4h`
@@ -177,74 +197,71 @@ berechnet alle drei Pricing-Methoden. Die Projekt-Defaults sind:
 - `--maturity-days 7`
 - `--backtest-payoff-mode window-event`
 
-Pricing mit den Defaults:
+Pricing with defaults:
 
 ```bash
 python gap_option_pricer.py --r 0 --q 0
 ```
 
-Rollierender Wochen-Backtest:
+Rolling weekly backtest:
 
 ```bash
 python gap_option_pricer.py --backtest --r 0 --q 0 --out outputs/backtest_trades.csv
 ```
 
-Das Default-Notional je verkaufter Wochenoption ist `1,000,000 USDT`. Intern
-wird dafuer pro Trade die BTC-Menge `1,000,000 / S0` verwendet.
+The default notional per sold weekly option is `1,000,000 USDT`. Internally, the
+code uses the BTC quantity `1,000,000 / S0` for each trade.
 
-## Binance-Daten laden
+## Loading Binance Data
 
-Das Script [`download_binance_ohlcv.py`](download_binance_ohlcv.py) laedt per
-Default BTCUSDT-4h-Spot-Kerzen der letzten 10 Jahre von Binance und speichert
-sie lokal in `BTCUSDT_4h_ohlcv.sqlite`:
+The script [`download_binance_ohlcv.py`](download_binance_ohlcv.py) loads
+BTCUSDT 4h spot candles for the last 10 years from Binance by default and
+stores them locally in `BTCUSDT_4h_ohlcv.sqlite`:
 
 ```bash
 python download_binance_ohlcv.py
 ```
 
-Die erzeugte SQLite-Datei nutzt die Tabelle `ohlcv` mit den Spalten, die auch
-der Pricer erwartet. Lokale SQLite-Datenbanken sind in `.gitignore`
-ausgeschlossen.
+The generated SQLite file uses the `ohlcv` table with the columns expected by
+the pricer. Local SQLite databases are excluded in `.gitignore`.
 
-## Backtest-Ergebnisse
+## Backtest Results
 
-Der aktuelle Backtest wurde mit der lokalen Datenbank
-`BTCUSDT_4h_ohlcv.sqlite` ausgefuehrt. Die 4h-Kerzen wurden zu
-Tages-Schlusskursen aggregiert.
+The current backtest was run with the local database
+`BTCUSDT_4h_ohlcv.sqlite`. The 4h candles were aggregated into daily closing
+prices.
 
-Parameter:
+Parameters:
 
-- Datenzeitraum: 2017-08-18 bis 2026-05-19
-- Tages-Schlusskurse: 3,188 gueltige UTC-Tages-Closes
-- initiale Kalibrierung: 50% der Tageshistorie; erster Verkauf am
-  Split-Zeitpunkt 2022-01-07
-- Backtest-Zeitraum: Verkaeufe von 2022-01-07 bis 2026-05-08, letzte
-  Optionsfaelligkeit am 2026-05-15
-- Anzahl verkaufter Wochenoptionen: 227
-- Laufzeit je Option: 7 Tage
-- Gap-Beobachtungsfenster: 2 Tage
-- Trigger: eine einzelne Close-to-Close-2-Tagesrendite kleiner oder gleich
-  `-10%`
-- Zinssatz und Dividendenrendite: `r = 0`, `q = 0`
-- Notional: `1,000,000 USDT` je verkaufter Wochenoption
+- Data period: 2017-08-18 to 2026-05-19
+- Daily closing prices: 3,188 valid UTC daily closes
+- Initial calibration: 50% of the daily history; first sale at the split date
+  2022-01-07
+- Backtest period: sales from 2022-01-07 to 2026-05-08, last option maturity on
+  2026-05-15
+- Number of sold weekly options: 227
+- Maturity per option: 7 days
+- Gap observation window: 2 days
+- Trigger: a single close-to-close 2-day return less than or equal to `-10%`
+- Interest rate and dividend yield: `r = 0`, `q = 0`
+- Notional: `1,000,000 USDT` per sold weekly option
 
-Ergebnis:
+Result:
 
-| Methode | Vereinnahmte Praemie | Realisierte Gap-Zahlung | Verkaeufer-PnL | Durchschnittspraemie | Durchschnittliche modellierte Event-Wahrscheinlichkeit |
+| Method | Collected Premium | Realized Gap Payment | Seller P&L | Average Premium | Average Modeled Event Probability |
 |---|---:|---:|---:|---:|---:|
-| analytisch | 944,321.03 USDT | 1,071,523.74 USDT | -127,202.70 USDT | 4,160.00 USDT | 0.6250% |
+| analytical | 944,321.03 USDT | 1,071,523.74 USDT | -127,202.70 USDT | 4,160.00 USDT | 0.6250% |
 | CRR | 942,840.36 USDT | 1,071,523.74 USDT | -128,683.38 USDT | 4,153.48 USDT | 0.6241% |
-| empirisch | 4,077,279.33 USDT | 1,071,523.74 USDT | 3,005,755.59 USDT | 17,961.58 USDT | 13.3810% |
+| empirical | 4,077,279.33 USDT | 1,071,523.74 USDT | 3,005,755.59 USDT | 17,961.58 USDT | 13.3810% |
 
-Mit der festen 2d/-10%-Schwelle sind im Backtest-Zeitraum 8 von 227 verkauften
-Wochenoptionen ausgeloest worden. Die realisierte Wochen-Event-Haeufigkeit lag
-damit bei 3.52%. Die realisierten 2-Tagesverluste in Event-Wochen lagen
-zwischen -20.89% und -10.75%; der Median lag bei -11.90%, das Mittel bei
--13.68%.
+With the fixed 2d / -10% threshold, 8 of the 227 sold weekly options were
+triggered in the backtest period. The realized weekly event frequency was
+therefore 3.52%. The realized 2-day losses in event weeks ranged from -20.89%
+to -10.75%; the median was -11.90%, and the mean was -13.68%.
 
-Stresswochen mit realisiertem Gap-Payoff:
+Stress weeks with realized gap payoff:
 
-| Verkauf | Fensterstart | Event | 2d-Verlust | Gap-Zahlung | PnL analytisch | PnL CRR | PnL empirisch |
+| Sale | Window Start | Event | 2d Loss | Gap Payment | Analytical P&L | CRR P&L | Empirical P&L |
 |---|---|---|---:|---:|---:|---:|---:|
 | 2022-01-14 | 2022-01-19 | 2022-01-21 | -12.52% | 121,103.22 | -98,842.68 | -99,010.10 | -98,394.18 |
 | 2022-02-25 | 2022-03-02 | 2022-03-04 | -10.81% | 120,969.41 | -109,141.22 | -108,918.07 | -98,309.73 |
@@ -255,45 +272,43 @@ Stresswochen mit realisiertem Gap-Payoff:
 | 2024-08-02 | 2024-08-03 | 2024-08-05 | -11.00% | 108,607.50 | -106,461.01 | -106,538.81 | -92,160.51 |
 | 2026-01-30 | 2026-02-03 | 2026-02-05 | -16.97% | 152,626.10 | -152,607.32 | -152,606.82 | -138,898.82 |
 
-Die analytische und die CRR-Methode liegen sehr nah beieinander. Im aktuellen
-2d/-10%-Setup bleiben sie trotz hoeherer Praemien leicht negativ. Die mittlere
-modellierte Event-Wahrscheinlichkeit von rund
-0.62% liegt weiter unter der realisierten Wochen-Event-Haeufigkeit von 3.52%.
-Der empirische Ansatz nimmt sehr viel mehr Praemie ein und bleibt im Backtest
-deutlich positiv, wird aber stark von alten BTC-Marktphasen in der
-Trainingshistorie beeinflusst: In der ersten Haelfte der Historie liegen 63
-einzelne 2-Tagesrenditen bei oder unter -10%.
+The analytical and CRR methods are very close to each other. In the current
+2d / -10% setup, both remain slightly negative despite the higher premiums. The
+average modeled event probability of roughly 0.62% remains below the realized
+weekly event frequency of 3.52%. The empirical approach collects much more
+premium and remains clearly positive in the backtest, but it is strongly
+influenced by older BTC market regimes in the training history: in the first
+half of the history, 63 individual 2-day returns are at or below -10%.
 
-Die 50/50-Aufteilung ist fuer den reproduzierbaren Methodenvergleich sinnvoll
-dokumentiert, sie ist aber keine Aussage ueber einen optimalen Produktionsfit.
-Gerade wegen der langen BTC-Historie sollten Sensitivitaeten fuer andere feste
-Schwellen, kuerzere rollierende Trainingsfenster und alternative
-Kalibrierfenster ergaenzt werden.
+The 50/50 split is usefully documented for the reproducible method comparison,
+but it is not a statement about an optimal production fit. Especially because
+of the long BTC history, sensitivities for other fixed thresholds, shorter
+rolling training windows, and alternative calibration windows should be added.
 
-![Backtest-Ergebnisse](docs/backtest_results.png)
+![Backtest results](docs/backtest_results.png)
 
-Die exportierten Detaildaten liegen lokal unter:
+The exported detail data is stored locally under:
 
 - `outputs/backtest_trades.csv`
 - `outputs/backtest_trades_summary.csv`
 
-## Analyse-Prompt
+## Analysis Prompt
 
-Ein Prompt fuer eine nachgelagerte AI, die alle Analysen erneut und vertieft mit
-der neuen Datenbasis ausfuehren soll, liegt in
+A prompt for a downstream AI agent that should rerun and deepen all analyses
+with the new data basis is available in
 [`ANALYSIS_PROMPT.md`](ANALYSIS_PROMPT.md).
 
-## Literatur
+## Literature
 
-- Black, F. und Scholes, M. (1973): "The Pricing of Options and Corporate
+- Black, F. and Scholes, M. (1973): "The Pricing of Options and Corporate
   Liabilities", *Journal of Political Economy*, 81(3), 637-654.
   https://doi.org/10.1086/260062
 - Merton, R. C. (1973): "Theory of Rational Option Pricing", *The Bell Journal
   of Economics and Management Science*, 4(1), 141-183.
   https://doi.org/10.2307/3003143
-- Reiner, E. und Rubinstein, M. (1991): "Unscrambling the Binary Code", *Risk*,
+- Reiner, E. and Rubinstein, M. (1991): "Unscrambling the Binary Code", *Risk*,
   4(9), 75-83.
-- Cox, J. C., Ross, S. A. und Rubinstein, M. (1979): "Option Pricing: A
+- Cox, J. C., Ross, S. A. and Rubinstein, M. (1979): "Option Pricing: A
   Simplified Approach", *Journal of Financial Economics*, 7(3), 229-263.
   https://doi.org/10.1016/0304-405X(79)90015-1
 - Haug, E. G. (1997/2007): *The Complete Guide to Option Pricing Formulas*,
